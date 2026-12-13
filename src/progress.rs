@@ -499,6 +499,24 @@ impl Progress {
             .store(done, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Shareable handle for reporting live per-file bytes from other
+    /// threads (parallel multipart workers): stores into the same
+    /// atomic counter the spinner reads.
+    pub fn file_progress_handle(&self) -> crate::dest::ProgressHandle {
+        let inner = Arc::clone(&self.inner);
+        let quiet = self.quiet;
+        Arc::new(move |done: u64| {
+            if quiet {
+                return;
+            }
+            inner
+                .lock()
+                .unwrap()
+                .file_done
+                .store(done, std::sync::atomic::Ordering::Relaxed);
+        })
+    }
+
     /// Reports an in-flight iCloud download: when the expected total
     /// size is known, the live `↓ done/total · rate · ETA` segment
     /// carries the information (no note); otherwise fall back to a

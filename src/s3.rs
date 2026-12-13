@@ -244,35 +244,54 @@ pub struct S3Client {
     pub agent: ureq::Agent,
 }
 
-/// A streaming multipart upload session.
+/// A streaming multipart upload session with parallel part upload.
 ///
-/// Bytes written through [`std::io::Write`] are buffered and uploaded
-/// as parts of `part_size` bytes; [`MultipartUpload::finish`] flushes
-/// the final partial part and completes the upload. `on_progress`
-/// receives cumulative uploaded bytes after each part. Dropping the
-/// session without `finish` leaves the upload incomplete (abort it
-/// explicitly via [`MultipartUpload::abort`] on error paths).
-pub(crate) struct MultipartUpload<C: FnMut(u64)> {
+/// Bytes written through [`std::io::Write`] are buffered into
+/// `part_size` parts and handed to a small worker pool through a
+/// bounded channel (backpressure in `write`); [`MultipartUpload::finish`]
+/// flushes the final partial part, drains the pool, and completes the
+/// upload with parts listed in ascending part-number order.
+/// `on_progress` receives cumulative uploaded bytes as parts finish.
+///
+/// Worker count: `RIPCORD_S3_UPLOAD_WORKERS` (default 4, clamp 1..16),
+/// further reduced for very large parts so queued + in-flight part
+/// memory stays bounded (~512 MiB worst case). Dropping the session
+/// without `finish` leaves the upload incomplete (abort it explicitly
+/// via [`MultipartUpload::abort`] on error paths).
+pub(crate) struct MultipartUpload {
     client: S3Client,
     key: String,
     upload_id: String,
     part_size: u64,
     buffer: Vec<u8>,
-    part_number: u64,
-    parts: Vec<(u64, String)>,
-    uploaded: u64,
-    on_progress: Option<C>,
+    next_number: u64,
+    tx: Option<std::sync::mpsc::SyncSender<(u64, Vec<u8>)>>,
+    results_rx: Option<std::sync::mpsc::Receiver<(u64, String)>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
-impl<C: FnMut(u64)> MultipartUpload<C> {
+/// Parallel part-upload worker count from
+/// `RIPCORD_S3_UPLOAD_WORKERS` (default 4, clamp 1..=16).
+fn upload_workers() -> usize {
+    std::env::var("RIPCORD_S3_UPLOAD_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
+
+impl MultipartUpload {
     /// Creates a new multipart upload. `extra` headers (e.g. content
-    /// type, SSE) are sent on the create request.
+    /// type, SSE) are sent on the create request and apply to the
+    /// completed object.
     pub fn new(
         client: S3Client,
         key: &str,
         extra: &[(String, String)],
         part_size: u64,
-        on_progress: Option<C>,
+        on_progress: Option<crate::dest::ProgressHandle>,
     ) -> Result<Self> {
         let resp = client.request(
             "POST", key,
@@ -282,42 +301,89 @@ impl<C: FnMut(u64)> MultipartUpload<C> {
         let xml = resp.into_string().unwrap_or_default();
         let upload_id = extract_first(&xml, "UploadId")
             .with_context(|| format!("S3 CreateMultipartUpload for {key} returned no UploadId: {xml}"))?;
+
+        // Bound total in-flight + queued part memory (~512 MiB worst
+        // case): reduce parallelism for very large parts.
+        let requested = upload_workers();
+        let by_memory = ((256 * 1024 * 1024) / part_size.max(1)) as usize;
+        let effective = requested.min(by_memory.max(1)).max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(effective * 2);
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<(u64, String)>();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let uploaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task_rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let mut workers = Vec::new();
+        for _ in 0..effective {
+            let rx = std::sync::Arc::clone(&task_rx);
+            let res = res_tx.clone();
+            let client_w = client.clone();
+            let key_w = key.to_string();
+            let upload_id_w = upload_id.clone();
+            let cancel_w = std::sync::Arc::clone(&cancel);
+            let error_w = std::sync::Arc::clone(&error);
+            let uploaded_w = std::sync::Arc::clone(&uploaded);
+            let progress_w = on_progress.clone();
+            workers.push(std::thread::spawn(move || loop {
+                let part = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => break,
+                };
+                let Ok((number, bytes)) = part else {
+                    break;
+                };
+                if cancel_w.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                let resp = client_w.request(
+                    "PUT", &key_w,
+                    &[
+                        ("partNumber".to_string(), number.to_string()),
+                        ("uploadId".to_string(), upload_id_w.clone()),
+                    ],
+                    &[], &sha256_hex(&bytes), None, Some(&bytes),
+                );
+                match resp {
+                    Ok(r) => {
+                        let etag = r.header("ETag").unwrap_or("").to_string();
+                        let total = uploaded_w.fetch_add(
+                            bytes.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        ) + bytes.len() as u64;
+                        if let Some(cb) = &progress_w {
+                            cb(total);
+                        }
+                        let _ = res.send((number, etag));
+                    }
+                    Err(e) => {
+                        if let Ok(mut slot) = error_w.lock() {
+                            if slot.is_none() {
+                                *slot = Some(format!("{e:#}"));
+                            }
+                        }
+                        cancel_w.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(res_tx);
         Ok(MultipartUpload {
             client,
             key: key.to_string(),
             upload_id,
             part_size,
             buffer: Vec::with_capacity(part_size as usize),
-            part_number: 0,
-            parts: Vec::new(),
-            uploaded: 0,
-            on_progress,
+            next_number: 0,
+            tx: Some(tx),
+            results_rx: Some(res_rx),
+            workers,
+            cancel,
+            error,
         })
     }
 
-    fn upload_part(&mut self, part: Vec<u8>) -> Result<()> {
-        self.part_number += 1;
-        let number = self.part_number;
-        let resp = self.client.request(
-            "PUT", &self.key,
-            &[
-                ("partNumber".to_string(), number.to_string()),
-                ("uploadId".to_string(), self.upload_id.clone()),
-            ],
-            &[], &sha256_hex(&part), None, Some(&part),
-        )?;
-        let etag = resp.header("ETag").unwrap_or("").to_string();
-        self.uploaded += part.len() as u64;
-        if let Some(cb) = &mut self.on_progress {
-            cb(self.uploaded);
-        }
-        self.parts.push((number, etag));
-        Ok(())
-    }
-
-    /// Aborts the upload (best effort): uploaded parts are discarded
-    /// server-side and not billed.
-    pub fn abort(&mut self) {
+    fn abort_delete(&self) {
         let _ = self.client.request(
             "DELETE", &self.key,
             &[("uploadId".to_string(), self.upload_id.clone())],
@@ -325,18 +391,49 @@ impl<C: FnMut(u64)> MultipartUpload<C> {
         );
     }
 
-    /// Flushes the final partial part (if any) and completes the upload.
+    /// Aborts the upload (best effort): workers are cancelled and
+    /// joined, uploaded parts are discarded server-side and not billed.
+    pub fn abort(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.tx.take();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+        self.abort_delete();
+    }
+
+    /// Flushes the final partial part (if any), drains the worker pool,
+    /// and completes the upload. On any part failure the upload is
+    /// aborted and the first error is returned.
     pub fn finish(mut self) -> Result<()> {
         if !self.buffer.is_empty() {
             let part = std::mem::take(&mut self.buffer);
-            self.upload_part(part)?;
+            self.next_number += 1;
+            let number = self.next_number;
+            if let Some(tx) = &self.tx {
+                let _ = tx.send((number, part));
+            }
         }
-        if self.parts.is_empty() {
+        self.tx.take();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+        if let Some(msg) = self.error.lock().map(|s| s.clone()).unwrap_or_default() {
+            self.abort_delete();
+            anyhow::bail!("{msg}");
+        }
+        let mut parts: Vec<(u64, String)> = match self.results_rx.take() {
+            Some(rx) => rx.into_iter().collect(),
+            None => Vec::new(),
+        };
+        parts.sort_by_key(|(number, _)| *number);
+        if parts.is_empty() {
+            self.abort_delete();
             anyhow::bail!("multipart upload for {} finished with no parts", self.key);
         }
         let mut xml =
             String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUpload>");
-        for (number, etag) in &self.parts {
+        for (number, etag) in &parts {
             xml.push_str(&format!(
                 "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>",
                 xml_escape(etag)
@@ -356,12 +453,32 @@ impl<C: FnMut(u64)> MultipartUpload<C> {
     }
 }
 
-impl<C: FnMut(u64)> std::io::Write for MultipartUpload<C> {
+impl std::io::Write for MultipartUpload {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "multipart upload cancelled",
+            ));
+        }
         self.buffer.extend_from_slice(buf);
         while self.buffer.len() >= self.part_size as usize {
+            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "multipart upload cancelled",
+                ));
+            }
             let part: Vec<u8> = self.buffer.drain(..self.part_size as usize).collect();
-            self.upload_part(part).map_err(std::io::Error::other)?;
+            self.next_number += 1;
+            let number = self.next_number;
+            let tx = self
+                .tx
+                .as_ref()
+                .expect("part sender is taken only by finish/abort");
+            tx.send((number, part)).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "multipart upload workers gone")
+            })?;
         }
         Ok(buf.len())
     }
@@ -524,7 +641,7 @@ impl S3Client {
         &self,
         rel_key: &str,
         local_path: &Path,
-        mut progress: Option<&mut dyn FnMut(u64)>,
+        progress: Option<crate::dest::ProgressHandle>,
     ) -> Result<()> {
         let key = self.key_for(rel_key);
         let mut extra = vec![("content-type".to_string(), "binary/octet-stream".to_string())];
@@ -536,7 +653,7 @@ impl S3Client {
             .len();
         if let Some((part_size, _count)) = multipart_plan(size, multipart_threshold()) {
             let mut session =
-                MultipartUpload::new(self.clone(), &key, &extra, part_size, progress.take())?;
+                MultipartUpload::new(self.clone(), &key, &extra, part_size, progress)?;
             let result = (|| -> Result<()> {
                 let mut reader = std::io::BufReader::new(
                     std::fs::File::open(local_path)

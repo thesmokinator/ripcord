@@ -10,6 +10,10 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+/// Shareable upload-progress callback: cumulative bytes processed.
+/// `Arc` so parallel multipart workers can all report through it.
+pub type ProgressHandle = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Default encrypted upload via a temporary staging file, removed on
 /// every path (success or failure) so interrupted runs cannot leak
 /// full-size ciphertext copies.
@@ -19,7 +23,7 @@ fn put_encrypted_staged<T: Store + ?Sized>(
     src: &Path,
     passphrase: &str,
     mtime: Option<std::time::SystemTime>,
-    mut on_progress: Option<&mut dyn FnMut(u64)>,
+    on_progress: Option<ProgressHandle>,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -28,7 +32,7 @@ fn put_encrypted_staged<T: Store + ?Sized>(
         .join(format!("ripcord-enc-{}-{n}", std::process::id()));
     let result = (|| {
         crate::encrypt::encrypt_file(passphrase, src, &staged)?;
-        if let Some(cb) = &mut on_progress {
+        if let Some(cb) = &on_progress {
             if let Ok(m) = std::fs::metadata(src) {
                 cb(m.len());
             }
@@ -54,11 +58,11 @@ pub trait Store {
         rel: &str,
         local: &Path,
         mtime: Option<std::time::SystemTime>,
-        mut progress: Option<&mut dyn FnMut(u64)>,
+        progress: Option<ProgressHandle>,
     ) -> Result<()> {
         let size = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
         self.put_file(rel, local, mtime)?;
-        if let Some(cb) = &mut progress {
+        if let Some(cb) = progress {
             cb(size);
         }
         Ok(())
@@ -75,7 +79,7 @@ pub trait Store {
         src: &Path,
         passphrase: &str,
         mtime: Option<std::time::SystemTime>,
-        on_progress: Option<&mut dyn FnMut(u64)>,
+        on_progress: Option<ProgressHandle>,
     ) -> Result<()> {
         put_encrypted_staged(self, rel, src, passphrase, mtime, on_progress)
     }
@@ -204,7 +208,7 @@ impl Store for FolderStore {
         src: &Path,
         passphrase: &str,
         mtime: Option<std::time::SystemTime>,
-        on_progress: Option<&mut dyn FnMut(u64)>,
+        on_progress: Option<ProgressHandle>,
     ) -> Result<()> {
         // Stream-encrypt straight into a sibling temp file (no second
         // full-size staging copy), then rename atomically.
@@ -216,7 +220,12 @@ impl Store for FolderStore {
         let result = (|| -> Result<()> {
             let mut out = std::fs::File::create(&tmp)
                 .with_context(|| format!("cannot create {}", tmp.display()))?;
-            crate::encrypt::encrypt_streaming(passphrase, src, &mut out, on_progress)?;
+            let mut cb = |v: u64| {
+                if let Some(f) = &on_progress {
+                    f(v);
+                }
+            };
+            crate::encrypt::encrypt_streaming(passphrase, src, &mut out, Some(&mut cb))?;
             out.sync_all()?;
             drop(out);
             if let Some(t) = mtime {
@@ -352,7 +361,7 @@ impl Store for S3Store {
         rel: &str,
         local: &Path,
         _mtime: Option<std::time::SystemTime>,
-        progress: Option<&mut dyn FnMut(u64)>,
+        progress: Option<ProgressHandle>,
     ) -> Result<()> {
         self.client.put_file_progress(rel, local, progress)
     }
@@ -362,7 +371,7 @@ impl Store for S3Store {
         src: &Path,
         passphrase: &str,
         mtime: Option<std::time::SystemTime>,
-        on_progress: Option<&mut dyn FnMut(u64)>,
+        on_progress: Option<ProgressHandle>,
     ) -> Result<()> {
         let size = std::fs::metadata(src)
             .with_context(|| format!("cannot stat {}", src.display()))?

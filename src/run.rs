@@ -743,23 +743,21 @@ fn process_file(
     }
     if plan.encrypt {
         let pass = passphrase.unwrap_or_default();
-        let mut on_progress = |done: u64| progress.file_progress(done);
         store
             .put_encrypted_stream(
                 &dest_key,
                 &file.local_path,
                 pass,
                 file.mtime,
-                Some(&mut on_progress),
+                Some(progress.file_progress_handle()),
             )
             .with_context(|| format!("encrypting/uploading {}", file.rel))?;
     } else {
-        let mut on_progress = |done: u64| progress.file_progress(done);
         store.put_file_progress(
             &dest_key,
             &file.local_path,
             file.mtime,
-            Some(&mut on_progress),
+            Some(progress.file_progress_handle()),
         )?;
     }
     Ok(base)

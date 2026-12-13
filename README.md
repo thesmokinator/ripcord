@@ -171,7 +171,7 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 
 ## S3 notes
 
-- Above 64 MiB (override: `RIPCORD_S3_MULTIPART_THRESHOLD_MB`) uploads use multipart upload: 16 MiB minimum parts, growing so a file never exceeds ~9 000 parts (50 GiB ≈ 3 200 × 16 MiB; 300 GB ≈ 34 MiB parts). Parts are uploaded sequentially, each retried independently; failed uploads are aborted best-effort. Encrypted large files stream straight into multipart parts, so neither a full-size staging copy nor a second read pass is needed.
+- Above 64 MiB (override: `RIPCORD_S3_MULTIPART_THRESHOLD_MB`) uploads use multipart upload: 16 MiB minimum parts, growing so a file never exceeds ~9 000 parts (50 GiB ≈ 3 200 × 16 MiB; 300 GB ≈ 34 MiB parts). Parts are uploaded by a small worker pool in parallel (`RIPCORD_S3_UPLOAD_WORKERS`, default 4; bounded queue keeps memory limited even for huge files), each retried independently; failed uploads are aborted best-effort. Encrypted large files stream straight into multipart parts, so neither a full-size staging copy nor a second read pass is needed.
 - Transient failures (network errors, HTTP 408/429/5xx) are retried with exponential backoff and jitter (5 attempts) for every operation.
 - If a run is killed mid-multipart, the incomplete upload is left in the bucket until you abort it with the provider tools or a lifecycle rule.
 
@@ -179,7 +179,7 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 
 - Hash-skip decisions trust size+mtime first, content hash second.
 - macOS only for `photos` and `icloud-drive` materialization; folder sources and S3 destinations work on any platform.
-- No parallel file uploads: one file at a time (multipart parts are sequential too).
+- No parallel file uploads: one file at a time (multipart parts of a single file upload in parallel).
 
 ## Development
 
