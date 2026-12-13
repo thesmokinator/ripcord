@@ -1,5 +1,7 @@
 # ripcord
 
+[![CI](https://github.com/thesmokinator/ripcord/actions/workflows/ci.yml/badge.svg)](https://github.com/thesmokinator/ripcord/actions/workflows/ci.yml) [![Version](https://img.shields.io/github/v/release/thesmokinator/ripcord?label=version)](https://github.com/thesmokinator/ripcord/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Backup CLI for **iCloud Photos** and **iCloud Drive** to storage you control: local folders, attached drives, NAS / SMB / NFS mounts, and S3 or S3-compatible buckets (Backblaze B2, Wasabi, R2, MinIO, …).
 
 ripcord is written from scratch in Rust. It does not read backups made by other tools; every destination holds a ripcord layout (see *Layout & encryption*).
@@ -184,8 +186,20 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 ## Development
 
 ```sh
-cargo test                          # unit + end-to-end engine tests (folder destinations)
-cargo clippy --all-targets          # lint
+cargo test                          # 37 tests: unit + folder engine + CLI end-to-end
+cargo clippy --all-targets -- -D warnings
 ```
 
-License: MIT.
+Test coverage at v0.1.0 (LLVM region coverage, union across test binaries; the S3 network paths and the macOS Photos/iCloud integrations are additionally covered by manual moto/live smokes):
+
+| Area | Regions |
+| --- | --- |
+| `main.rs` (CLI dispatch, via CLI tests) | ~75% |
+| `manifest.rs`, `run.rs` | ~70–75% |
+| `encrypt.rs`, `macos.rs` | ~66–71% |
+| `progress.rs`, `config.rs` | ~60–62% |
+| `dest.rs`, `source.rs` | ~44–50% |
+| `s3.rs` (signing/retry/planning; live flows via moto) | ~26% |
+| `photos.rs` (PhotoKit/Swift exporter; manual smoke only) | 0% automated |
+
+License: MIT. See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
