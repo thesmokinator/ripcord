@@ -40,6 +40,8 @@ struct Inner {
     errors: usize,
     /// Relative path of the item being processed (for display).
     current: String,
+    /// Extra status note, e.g. an in-flight iCloud download.
+    note: String,
     /// Run start time.
     started: Instant,
     /// Last non-TTY line emission.
@@ -93,15 +95,17 @@ fn render(inner: &Inner, tty: bool) -> String {
         .map(|t| t.to_string())
         .unwrap_or_else(|| "…".to_string());
     let elapsed = fmt_elapsed(inner.started.elapsed());
-    let current = if inner.current.is_empty() {
-        String::new()
-    } else {
-        format!(" · {}", inner.current)
-    };
+    let mut tail = String::new();
+    if !inner.current.is_empty() {
+        tail.push_str(&format!(" · {}", inner.current));
+    }
+    if !inner.note.is_empty() {
+        tail.push_str(&format!(" · {}", inner.note));
+    }
     if tty {
         let frame = SPINNER[(inner.started.elapsed().as_millis() / 120) as usize % SPINNER.len()];
-        let mut line = format!(
-            "{frame} [{}] {} {} {}/{} · downloaded {} · {} copied · {} · errors {}{}",
+        let head = format!(
+            "{frame} [{}] {} {} {}/{} · downloaded {} · {} copied · {} · errors {}",
             inner.plan,
             inner.phase,
             inner.source,
@@ -110,30 +114,12 @@ fn render(inner: &Inner, tty: bool) -> String {
             inner.downloaded,
             human_bytes(inner.bytes_copied),
             elapsed,
-            inner.errors,
-            current
+            inner.errors
         );
         // Keep the line within a sane terminal width by trimming the
-        // current-path tail first.
-        if line.chars().count() > 110 {
-            let without_current_len = line.chars().count() - current.chars().count();
-            let budget = 110usize.saturating_sub(without_current_len);
-            let trimmed = truncate_tail(&inner.current, budget);
-            line = format!(
-                "{frame} [{}] {} {} {}/{} · downloaded {} · {} copied · {} · errors {} · {}",
-                inner.plan,
-                inner.phase,
-                inner.source,
-                inner.done,
-                total,
-                inner.downloaded,
-                human_bytes(inner.bytes_copied),
-                elapsed,
-                inner.errors,
-                trimmed
-            );
-        }
-        line
+        // tail (current path + note) from the left, preserving its end.
+        let budget = 160usize.saturating_sub(head.chars().count());
+        format!("{head}{}", truncate_tail(&tail, budget))
     } else {
         format!(
             "[{}] {} {}: {}/{} downloaded={} copied_bytes={} errors={} elapsed={}{}",
@@ -146,7 +132,7 @@ fn render(inner: &Inner, tty: bool) -> String {
             inner.bytes_copied,
             inner.errors,
             elapsed,
-            current
+            tail
         )
     }
 }
@@ -177,6 +163,7 @@ impl Progress {
             bytes_copied: 0,
             errors: 0,
             current: String::new(),
+            note: String::new(),
             started: Instant::now(),
             last_line_emit: Instant::now(),
             finished: false,
@@ -220,6 +207,7 @@ impl Progress {
         inner.bytes_copied = 0;
         inner.errors = 0;
         inner.current = String::new();
+        inner.note = String::new();
         if !self.tty {
             eprintln!("{}", render(&inner, false));
             inner.last_line_emit = Instant::now();
@@ -245,12 +233,30 @@ impl Progress {
             inner.errors += 1;
         }
         inner.current = rel.to_string();
+        inner.note = String::new();
         if !self.tty
             && (inner.done % 100 == 0 || inner.last_line_emit.elapsed() >= Duration::from_secs(10))
         {
             eprintln!("{}", render(&inner, false));
             inner.last_line_emit = Instant::now();
         }
+    }
+
+    /// Reports an in-flight wait for one item (e.g. an iCloud download
+    /// that has not completed yet), including bytes materialized so far
+    /// when known. Cleared by the next [`Progress::item`] call.
+    pub fn waiting(&mut self, rel: &str, downloaded_bytes: Option<u64>) {
+        if self.quiet {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.current = rel.to_string();
+        inner.note = match downloaded_bytes {
+            Some(bytes) if bytes > 0 => {
+                format!("downloading from iCloud · {} so far", human_bytes(bytes))
+            }
+            _ => "downloading from iCloud".to_string(),
+        };
     }
 
     /// Stops the ticker and clears the spinner line (TTY only).
@@ -298,6 +304,7 @@ mod tests {
             bytes_copied: 812_000_000,
             errors: 1,
             current: "Files/Documents/contratto.pdf".to_string(),
+            note: "downloading from iCloud · 12.0 MiB so far".to_string(),
             started: Instant::now(),
             last_line_emit: Instant::now(),
             finished: false,
@@ -325,6 +332,7 @@ mod tests {
         assert!(line.contains("1204/4231"), "{line}");
         assert!(line.contains("downloaded 37"), "{line}");
         assert!(line.contains("contratto.pdf"), "{line}");
+        assert!(line.contains("downloading from iCloud"), "{line}");
         let plain = render(&sample_inner(), false);
         assert!(plain.contains("downloaded=37"), "{plain}");
     }
@@ -334,7 +342,7 @@ mod tests {
         let mut inner = sample_inner();
         inner.current = format!("Files/{}", "a".repeat(300));
         let line = render(&inner, true);
-        assert!(line.chars().count() <= 112, "len={} line={line}", line.chars().count());
+        assert!(line.chars().count() <= 162, "len={} line={line}", line.chars().count());
     }
 
     #[test]

@@ -199,9 +199,21 @@ contents are visible at rest. The restore kit needs the `age` CLI and
 ## iCloud Drive materialization
 
 Files that exist only as iCloud placeholders (`name.ext.icloud`) or as
-evicted items are downloaded (`NSFileManager` on macOS, `brctl` fallback)
-before copying, with a per-file timeout (`download_timeout_secs`, default
-300). Any failure becomes an `error` manifest record and is listed in the
+evicted items are downloaded by ripcord itself before copying:
+
+- At plan start, ripcord requests a recursive download of the iCloud
+  Drive root, so the file-provider daemon fetches in parallel while the
+  backup proceeds.
+- Per file, it asks `NSFileManager` to materialize the item (checking
+  every error), with a checked `brctl download` retry on the parent
+  folder. The progress line shows the file currently downloading and
+  the bytes materialized so far.
+- If nothing changes for 60 seconds (placeholder still present, size
+  and status unchanged) after both trigger attempts, the file fails
+  fast with a clear error instead of waiting out the per-file timeout
+  (`download_timeout_secs`, default 300 s).
+
+Any failure becomes an `error` manifest record and is listed in the
 final report; the run continues with the remaining files.
 
 ## Photos and TCC (macOS)

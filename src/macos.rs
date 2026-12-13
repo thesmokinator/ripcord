@@ -58,6 +58,23 @@ pub fn start_download(_path: &Path) -> anyhow::Result<()> {
     anyhow::bail!("iCloud downloads are macOS-only")
 }
 
+/// Whether `path` is a ubiquitous (iCloud-managed) item at all. Plain
+/// local files report a `notDownloaded` ubiquitous status, so callers
+/// must not treat that alone as "needs download".
+#[cfg(target_os = "macos")]
+pub fn is_ubiquitous(path: &Path) -> bool {
+    use objc2_foundation::{NSFileManager, NSURL};
+    let Some(url) = NSURL::from_file_path(path) else {
+        return false;
+    };
+    NSFileManager::defaultManager().isUbiquitousItemAtURL(&url)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_ubiquitous(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn downloading_status(_path: &Path) -> Option<String> {
     None

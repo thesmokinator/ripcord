@@ -1,10 +1,12 @@
 //! Backup sources: plain folders and the personal iCloud Drive folder
 //! (`~/Library/Mobile Documents/com~apple~CloudDocs`).
 //!
-//! iCloud items are always materialized (downloaded) before copying:
-//! placeholder files (`name.ext.icloud`) and evicted items trigger a
-//! download via `NSFileManager` (falling back to `brctl download`), with
-//! polling until the real file appears. Failures become error records in
+//! iCloud items are always materialized (downloaded) before copying —
+//! by the engine, via [`materialize`], so progress stays visible during
+//! long downloads: `NSFileManager` triggers on both candidate paths,
+//! a checked `brctl download` retry on the parent folder, and a
+//! fail-fast stall limit (60 s without any change) instead of waiting
+//! out the full per-file timeout. Failures become error records in
 //! the run manifest instead of aborting the run.
 
 use anyhow::{Context, Result};
@@ -23,8 +25,12 @@ pub struct SourceFile {
     pub size: u64,
     /// Source modification time, when available.
     pub mtime: Option<SystemTime>,
-    /// Whether the file had to be downloaded from iCloud.
+    /// Whether the item had to be downloaded from iCloud.
     pub downloaded: bool,
+    /// Whether the engine must materialize this item before copying
+    /// (iCloud Drive items). Materialization is engine-driven so the
+    /// progress reporter can show the in-flight download.
+    pub materialize: bool,
     /// Temporary exported file to delete on drop (Photos provider).
     pub temp_path: Option<PathBuf>,
 }
@@ -64,6 +70,11 @@ pub trait SourceProvider {
     fn count_hint(&self) -> Option<usize> {
         None
     }
+    /// Best-effort kickoff of bulk work before enumeration (iCloud
+    /// Drive: recursive download request so the daemon fetches in
+    /// parallel while the engine copies). Failures are not fatal here:
+    /// per-item materialization surfaces real errors.
+    fn kickoff_downloads(&self) {}
 }
 
 fn rel_string(root: &Path, path: &Path) -> String {
@@ -84,6 +95,9 @@ fn metadata_of(path: &Path) -> (u64, Option<SystemTime>) {
         Err(_) => (0, None),
     }
 }
+
+/// Cached directory scan: `(files, enumeration errors)`.
+type ScanResult = (Vec<PathBuf>, Vec<String>);
 
 /// Collects regular files under `root`, sorted by path. Symlinks to
 /// files are followed; broken symlinks and unreadable entries are
@@ -118,11 +132,11 @@ pub struct FolderProvider {
     pub id: String,
     /// Folder to back up.
     pub root: PathBuf,
-    scan: std::sync::OnceLock<(Vec<PathBuf>, Vec<String>)>,
+    scan: std::sync::OnceLock<ScanResult>,
 }
 
 impl FolderProvider {
-    fn scan(&self) -> &(Vec<PathBuf>, Vec<String>) {
+    fn scan(&self) -> &ScanResult {
         self.scan.get_or_init(|| collect_files(&self.root))
     }
 
@@ -159,6 +173,7 @@ impl SourceProvider for FolderProvider {
                 size,
                 mtime,
                 downloaded: false,
+                materialize: false,
                 temp_path: None,
             })
         });
@@ -172,7 +187,7 @@ pub struct ICloudDriveProvider {
     pub root: PathBuf,
     /// Per-file download timeout.
     pub timeout: Duration,
-    scan: std::sync::OnceLock<(Vec<PathBuf>, Vec<String>)>,
+    scan: std::sync::OnceLock<ScanResult>,
 }
 
 impl ICloudDriveProvider {
@@ -194,7 +209,7 @@ impl ICloudDriveProvider {
         }
     }
 
-    fn scan(&self) -> &(Vec<PathBuf>, Vec<String>) {
+    fn scan(&self) -> &ScanResult {
         self.scan.get_or_init(|| collect_files(&self.root))
     }
 }
@@ -204,6 +219,22 @@ fn is_placeholder(path: &Path) -> bool {
     path.extension().map(|e| e == "icloud").unwrap_or(false)
 }
 
+/// Returns the placeholder path (`name.ext.icloud`) for a real path.
+fn placeholder_path_for(real: &Path) -> PathBuf {
+    let name = real.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    real.with_file_name(format!("{name}.icloud"))
+}
+
+/// Splits an item path into `(real_path, placeholder_path)`, whichever
+/// form the input takes.
+fn split_real_placeholder(path: &Path) -> (PathBuf, PathBuf) {
+    if is_placeholder(path) {
+        (placeholder_real_path(path), path.to_path_buf())
+    } else {
+        (path.to_path_buf(), placeholder_path_for(path))
+    }
+}
+
 /// Returns the real path for a placeholder path.
 fn placeholder_real_path(path: &Path) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -211,78 +242,153 @@ fn placeholder_real_path(path: &Path) -> PathBuf {
     path.with_file_name(real)
 }
 
-/// Waits until `path` is fully materialized or `timeout` elapses.
-fn wait_until_downloaded(path: &Path, placeholder: &Path, timeout: Duration) -> Result<()> {
-    let start = std::time::Instant::now();
-    let mut last_size: Option<u64> = None;
-    let mut stable_checks = 0u32;
-    loop {
-        let placeholder_gone = !placeholder.exists();
-        let real_exists = path.exists() && path.is_file();
-        // When Foundation can report status, trust it over heuristics.
-        let status = crate::macos::downloading_status(path);
-        let ready = match &status {
-            Some(s) if s == "downloaded" => placeholder_gone && real_exists,
-            Some(_) => false,
-            None => {
-                if placeholder_gone && real_exists {
-                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                    if Some(size) == last_size {
-                        stable_checks += 1;
-                    } else {
-                        stable_checks = 0;
-                        last_size = Some(size);
-                    }
-                    stable_checks >= 2 && size > 0 || stable_checks >= 4
-                } else {
-                    false
-                }
-            }
-        };
-        if ready {
-            return Ok(());
+/// Options for [`materialize`].
+#[derive(Debug, Clone)]
+pub struct MaterializeOpts {
+    /// Hard per-file timeout.
+    pub timeout: Duration,
+    /// Fail (after one `brctl` retry) when nothing changes for this long.
+    pub stall_limit: Duration,
+}
+
+impl Default for MaterializeOpts {
+    fn default() -> Self {
+        MaterializeOpts {
+            timeout: Duration::from_secs(300),
+            stall_limit: Duration::from_secs(60),
         }
-        if start.elapsed() > timeout {
-            anyhow::bail!(
-                "timed out after {}s waiting for iCloud download of {}",
-                timeout.as_secs(),
-                path.display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
-/// Materializes one iCloud item. Returns `(real_path, was_downloaded)`.
-fn materialize(path: &Path, timeout: Duration) -> Result<(PathBuf, bool)> {
-    let (real, placeholder) = if is_placeholder(path) {
-        (placeholder_real_path(path), path.to_path_buf())
-    } else {
-        (path.to_path_buf(), placeholder_real_path(path))
-    };
-    let status = crate::macos::downloading_status(&real);
-    let needs_download = placeholder.exists() || matches!(status.as_deref(), Some("notDownloaded") | Some("downloading"));
-    if !needs_download {
-        // Not a placeholder and (per Foundation, when available) already
-        // downloaded. Files newly created locally may report no status;
-        // treat them as present.
-        if real.exists() {
-            return Ok((real, false));
+/// Runs `/usr/bin/brctl download <path>` and checks exit status/stderr.
+pub fn brctl_download(path: &Path) -> Result<()> {
+    let output = std::process::Command::new("/usr/bin/brctl")
+        .arg("download")
+        .arg(path)
+        .output()
+        .with_context(|| format!("cannot run /usr/bin/brctl download {}", path.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "brctl download {} failed ({}): {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Progress callback invoked while an iCloud download is in flight:
+/// `(real_path, materialized_bytes_so_far)`.
+type ProgressCb<'a> = dyn FnMut(&Path, u64) + 'a;
+
+/// Materializes one iCloud item: triggers the download (NSFileManager on
+/// both the real and placeholder paths), polls with progress callbacks,
+/// and fails fast when nothing changes for `stall_limit` (one checked
+/// `brctl` retry on the parent folder in between) instead of waiting
+/// out the full hard timeout. Returns `(real_path, was_downloaded)`.
+pub fn materialize<'a>(
+    path: &Path,
+    timeout: Duration,
+    on_progress: Option<&'a mut ProgressCb<'a>>,
+) -> Result<(PathBuf, bool)> {
+    let opts = MaterializeOpts { timeout, stall_limit: Duration::from_secs(60) };
+    materialize_with(path, &opts, on_progress)
+}
+
+fn materialize_with<'a>(
+    path: &Path,
+    opts: &MaterializeOpts,
+    mut on_progress: Option<&'a mut ProgressCb<'a>>,
+) -> Result<(PathBuf, bool)> {
+    let (real, placeholder) = split_real_placeholder(path);
+    let status0 = crate::macos::downloading_status(&real);
+    if !placeholder.exists()
+        && real.is_file()
+        && (status0.as_deref() != Some("notDownloaded") || !crate::macos::is_ubiquitous(&real))
+    {
+        return Ok((real, false));
+    }
+
+    // Trigger phase: ask Foundation on both candidate paths and keep
+    // every error — silent failure here used to mean a blind wait.
+    let mut trigger_errors: Vec<String> = Vec::new();
+    let mut tried: Vec<PathBuf> = Vec::new();
+    for cand in [real.clone(), placeholder.clone()] {
+        if tried.contains(&cand) {
+            continue;
+        }
+        tried.push(cand.clone());
+        if let Err(e) = crate::macos::start_download(&cand) {
+            trigger_errors.push(format!("{}: {e:#}", cand.display()));
         }
     }
-    // Trigger the download: NSFileManager first, brctl as fallback.
-    if let Err(e) = crate::macos::start_download(&real) {
-        let _ = std::process::Command::new("/usr/bin/brctl")
-            .arg("download")
-            .arg(&real)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .with_context(|| format!("brctl download fallback failed after: {e}"))?;
+
+    let start = std::time::Instant::now();
+    let mut last_change = std::time::Instant::now();
+    let mut last_sig: Option<(bool, Option<u64>, Option<String>)> = None;
+    let mut brctl_attempted = false;
+    loop {
+        let ph_exists = placeholder.exists();
+        let real_size = std::fs::metadata(&real).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let status = crate::macos::downloading_status(&real);
+        let sig = (ph_exists, real_size, status.clone());
+        if last_sig.as_ref() != Some(&sig) {
+            last_sig = Some(sig);
+            last_change = std::time::Instant::now();
+        }
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(&real, real_size.unwrap_or(0));
+        }
+        let ready = match status.as_deref() {
+            Some("downloaded") => !ph_exists && real.is_file(),
+            Some(_) => false,
+            // No status available: the placeholder disappearing (the
+            // file provider materializes atomically) means completion.
+            None => !ph_exists && real.is_file(),
+        };
+        if ready {
+            return Ok((real, true));
+        }
+        if start.elapsed() > opts.timeout {
+            anyhow::bail!(
+                "iCloud download timed out after {}s for {} (errors: [{}])",
+                opts.timeout.as_secs(),
+                real.display(),
+                trigger_errors.join("; ")
+            );
+        }
+        if last_change.elapsed() > opts.stall_limit {
+            if !brctl_attempted {
+                brctl_attempted = true;
+                let parent = real.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                match brctl_download(&parent) {
+                    Ok(()) => {
+                        last_change = std::time::Instant::now();
+                    }
+                    Err(e) => {
+                        anyhow::bail!(
+                            "iCloud download failed for {}: no progress for {}s; \
+                             NSFileManager errors: [{}]; brctl fallback failed: {e:#}",
+                            real.display(),
+                            opts.stall_limit.as_secs(),
+                            trigger_errors.join("; ")
+                        );
+                    }
+                }
+            } else {
+                anyhow::bail!(
+                    "iCloud download stalled for {}s (total {}s) for {}: \
+                     placeholder_present={ph_exists} status={status:?} errors: [{}]",
+                    opts.stall_limit.as_secs(),
+                    start.elapsed().as_secs(),
+                    real.display(),
+                    trigger_errors.join("; ")
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
-    wait_until_downloaded(&real, &placeholder, timeout)
-        .with_context(|| format!("iCloud download failed for {}", real.display()))?;
-    Ok((real, true))
 }
 
 impl SourceProvider for ICloudDriveProvider {
@@ -294,9 +400,24 @@ impl SourceProvider for ICloudDriveProvider {
         Some(self.scan().0.len())
     }
 
+    fn kickoff_downloads(&self) {
+        // Ask the file-provider daemon to fetch the whole tree in
+        // parallel; per-item materialization in the engine still
+        // verifies each file before it is copied.
+        if let Err(e) = crate::macos::start_download(&self.root) {
+            match brctl_download(&self.root) {
+                Ok(()) => {}
+                Err(e2) => eprintln!(
+                    "[Files] warning: could not request iCloud downloads for {}: \
+                     NSFileManager: {e:#}; brctl: {e2:#}",
+                    self.root.display()
+                ),
+            }
+        }
+    }
+
     fn items(&self) -> Box<dyn Iterator<Item = SourceItem> + '_> {
         let root = self.root.clone();
-        let timeout = self.timeout;
         let (files_owned, errors_owned) = self.scan();
         let files = files_owned.clone();
         let error_items = errors_owned.clone().into_iter().map(|message| SourceItem::Error {
@@ -305,29 +426,27 @@ impl SourceProvider for ICloudDriveProvider {
             message,
         });
         let file_items = files.into_iter().map(move |p| {
-            let entry_rel = format!("Files/{}", rel_string(&root, &p));
-            match materialize(&p, timeout) {
-                Ok((real, downloaded)) => {
-                    // Recompute the relative path from the real file so
-                    // placeholders map to their true destination name.
-                    let rel = format!("Files/{}", rel_string(&root, &real));
-                    let (size, mtime) = metadata_of(&real);
-                    SourceItem::File(SourceFile {
-                        source_label: "Files".to_string(),
-                        rel,
-                        local_path: real,
-                        size,
-                        mtime,
-                        downloaded,
-                        temp_path: None,
-                    })
-                }
-                Err(e) => SourceItem::Error {
-                    label: "Files".to_string(),
-                    rel: entry_rel,
-                    message: format!("{e:#}"),
-                },
-            }
+            // The destination name always derives from the real path,
+            // even while only the placeholder exists. Materialization
+            // itself is engine-driven so progress stays visible and
+            // stalls fail fast instead of waiting out the timeout.
+            let real = if is_placeholder(&p) {
+                placeholder_real_path(&p)
+            } else {
+                p.clone()
+            };
+            let rel = format!("Files/{}", rel_string(&root, &real));
+            let (size, mtime) = metadata_of(&real);
+            SourceItem::File(SourceFile {
+                source_label: "Files".to_string(),
+                rel,
+                local_path: p,
+                size,
+                mtime,
+                downloaded: false,
+                materialize: true,
+                temp_path: None,
+            })
         });
         Box::new(error_items.chain(file_items))
     }
@@ -356,4 +475,54 @@ pub fn icloud_redirected_folders(home: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ripcord-src-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn materialize_fast_path_for_present_file() {
+        let dir = tempdir("present");
+        let real = dir.join("real.txt");
+        std::fs::write(&real, b"already here").unwrap();
+        let opts = MaterializeOpts {
+            timeout: Duration::from_secs(5),
+            stall_limit: Duration::from_millis(200),
+        };
+        let (path, downloaded) = materialize_with(&real, &opts, None).unwrap();
+        assert_eq!(path, real);
+        assert!(!downloaded);
+    }
+
+    #[test]
+    fn materialize_missing_file_fails_fast_instead_of_timing_out() {
+        let dir = tempdir("missing");
+        // Only the placeholder exists; the real file never appears.
+        std::fs::write(dir.join("ghost.txt.icloud"), b"placeholder").unwrap();
+        let opts = MaterializeOpts {
+            timeout: Duration::from_secs(30),
+            stall_limit: Duration::from_millis(250),
+        };
+        let start = std::time::Instant::now();
+        let result = materialize_with(&dir.join("ghost.txt.icloud"), &opts, None);
+        let elapsed = start.elapsed();
+        let err = result.expect_err("missing file must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "stall detection must fail fast, took {elapsed:?}: {msg}"
+        );
+        assert!(
+            msg.contains("stalled") || msg.contains("brctl") || msg.contains("no progress"),
+            "error should explain the stall/fallback: {msg}"
+        );
+    }
 }

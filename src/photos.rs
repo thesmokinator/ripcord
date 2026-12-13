@@ -308,6 +308,7 @@ impl SourceProvider for PhotosProvider {
                                 size: entry.size,
                                 mtime,
                                 downloaded: false,
+                                materialize: false,
                                 temp_path: Some(entry.file),
                             })
                         })

@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::config::{glob_match, Config, Destination, Mode, Plan};
 use crate::dest::{FolderStore, PlanLock, S3Store, Store};
@@ -332,6 +332,7 @@ pub fn run_plan(
     }
 
     let providers = build_providers(cfg, plan);
+    let download_timeout = Duration::from_secs(cfg.download_timeout(plan));
     let mut progress = crate::progress::Progress::new(&plan.name, quiet);
     let stage = staging_dir()?;
     let mut report = RunReport {
@@ -371,6 +372,7 @@ pub fn run_plan(
 
     for provider in &providers {
         progress.enumerating(provider.label(), provider.count_hint());
+        provider.kickoff_downloads();
         for item in provider.items() {
             match item {
                 SourceItem::Error { rel, message, label } => {
@@ -381,7 +383,7 @@ pub fn run_plan(
                     report.error_details.push(format!("{rel}: {message}"));
                     seen_rels.insert(rel);
                 }
-                SourceItem::File(file) => {
+                SourceItem::File(mut file) => {
                     if is_excluded(&plan.exclude, &file.rel) {
                         progress.item(&file.rel, false, 0, false);
                         continue;
@@ -390,6 +392,48 @@ pub fn run_plan(
                     if done_rels.contains(&file.rel) {
                         progress.item(&file.rel, file.downloaded, 0, false);
                         continue; // already recorded by the interrupted run
+                    }
+                    // Engine-driven materialization (iCloud Drive): the
+                    // progress reporter tracks the in-flight download and
+                    // stalls fail fast inside `materialize`.
+                    if file.materialize {
+                        let rel_for_progress = file.rel.clone();
+                        let mut on_wait = |_p: &Path, bytes: u64| {
+                            progress.waiting(&rel_for_progress, Some(bytes));
+                        };
+                        let mat = crate::source::materialize(
+                            &file.local_path,
+                            download_timeout,
+                            Some(&mut on_wait),
+                        );
+                        match mat {
+                            Ok((real_path, downloaded)) => {
+                                file.local_path = real_path;
+                                file.downloaded = downloaded;
+                                if let Ok(m) = std::fs::metadata(&file.local_path) {
+                                    file.size = m.len();
+                                    file.mtime = m.modified().ok();
+                                }
+                            }
+                            Err(e) => {
+                                progress.item(&file.rel, false, 0, true);
+                                let name = record_name(plan, passphrase.as_deref(), &file.rel);
+                                records.push(Record::error(
+                                    &file.source_label,
+                                    &file.rel,
+                                    &name,
+                                    format!("{e:#}"),
+                                ));
+                                report.errors += 1;
+                                report.error_details.push(format!("{}: {e:#}", file.rel));
+                                since_flush += 1;
+                                if since_flush >= 50 {
+                                    flush_manifest(store.as_ref(), &records)?;
+                                    since_flush = 0;
+                                }
+                                continue;
+                            }
+                        }
                     }
                     let outcome = process_file(
                         plan,
