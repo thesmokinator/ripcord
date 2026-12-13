@@ -318,11 +318,6 @@ fn staging_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Hashes a file (hex SHA-256).
-fn hash_file(path: &Path) -> Result<String> {
-    crate::s3::sha256_file(path)
-}
-
 /// Executes one plan. Returns a report; per-item errors are recorded in
 /// the manifest and the report, and do not abort the run.
 pub fn run_plan(
@@ -724,7 +719,7 @@ fn process_file(
                     return finish_unchanged(plan, store, root, prev, &prev_key, base);
                 }
                 if let Some(prev_hash) = &prev.sha256 {
-                    let hash = hash_file(&file.local_path)?;
+                    let hash = crate::s3::sha256_file(&file.local_path)?;
                     if &hash == prev_hash {
                         base.sha256 = Some(hash);
                         return finish_unchanged(plan, store, root, prev, &prev_key, base);
@@ -736,7 +731,7 @@ fn process_file(
 
     // New or changed: hash, then store (encrypting as a stream when
     // the destination supports it — no full-size staging copy).
-    let hash = hash_file(&file.local_path)?;
+    let hash = crate::s3::sha256_file(&file.local_path)?;
     base.sha256 = Some(hash);
     if dry_run {
         return Ok(base);
@@ -784,7 +779,7 @@ fn finish_unchanged(
         // attempted, and S3 callers pass `plan` destinations where copy
         // is available too. To avoid S3 duplication we treat snapshot
         // reuse as a reference unless the store is a folder store.
-        if is_folder_store(store) {
+        if store.is_folder() {
             store.copy(prev_key, &dest_key)?;
             base.status = Status::Copied;
         } else {
@@ -796,13 +791,6 @@ fn finish_unchanged(
         base.status = Status::Skipped;
         Ok(base)
     }
-}
-
-/// Type check helper: folder stores support hard links.
-fn is_folder_store(store: &dyn Store) -> bool {
-    // SAFETY of trait-object downcast: we only ever construct two store
-    // types; use Any via a marker on FolderStore instead of a raw cast.
-    store.is_folder()
 }
 
 /// Restores one run (default: the plan's last run) into `out_dir`.

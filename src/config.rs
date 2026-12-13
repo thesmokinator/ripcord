@@ -23,16 +23,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Parses a mode from its textual representation.
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "snapshot" => Ok(Mode::Snapshot),
-            "incremental" => Ok(Mode::Incremental),
-            "mirrored" => Ok(Mode::Mirrored),
-            other => bail!("unknown mode '{other}' (expected snapshot|incremental|mirrored)"),
-        }
-    }
-
     /// Returns the textual representation of the mode.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -432,6 +422,21 @@ mod tests {
         assert!(glob_match(".DS_Store", ".DS_Store"));
         assert!(glob_match("Files/**", "Files/a/b.txt"));
         assert!(!glob_match("Files/**", "Photos/a.jpg"));
+    }
+
+    #[test]
+    fn include_hidden_resolution() {
+        let mut cfg: Config = toml::from_str(SAMPLE_CONFIG).unwrap();
+        // Sample plans do not set include_hidden: default false.
+        assert!(!cfg.plan_include_hidden(&cfg.plans[0].clone()));
+        // Global settings default applies...
+        cfg.settings.include_hidden = Some(true);
+        assert!(cfg.plan_include_hidden(&cfg.plans[0].clone()));
+        // ...and a plan-level Some(false) overrides it.
+        cfg.plans[0].include_hidden = Some(false);
+        assert!(!cfg.plan_include_hidden(&cfg.plans[0].clone()));
+        cfg.plans[0].include_hidden = Some(true);
+        assert!(cfg.plan_include_hidden(&cfg.plans[0].clone()));
     }
 
     #[test]

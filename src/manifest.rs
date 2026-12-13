@@ -9,8 +9,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
 
 /// Outcome of a single item in a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,19 +27,6 @@ pub enum Status {
     /// Mirrored deletion: the file was moved to `Deleted/` at the
     /// destination (`ref_key` holds the Deleted object key).
     Deleted,
-}
-
-impl Status {
-    /// Returns the textual representation.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Status::Copied => "copied",
-            Status::Skipped => "skipped",
-            Status::Reused => "reused",
-            Status::Error => "error",
-            Status::Deleted => "deleted",
-        }
-    }
 }
 
 /// One manifest line.
@@ -93,71 +78,6 @@ impl Record {
             downloaded: false,
         }
     }
-}
-
-/// A manifest writer appending JSONL records (line-buffered, durable
-/// enough for crash resume: committed records survive a kill).
-pub struct ManifestWriter {
-    file: std::fs::File,
-    /// In-memory copy of every record written so far.
-    pub records: Vec<Record>,
-}
-
-impl ManifestWriter {
-    /// Opens (creating if needed) a manifest file for appending.
-    pub fn open_append(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut records = Vec::new();
-        if path.exists() {
-            let f = std::fs::File::open(path)?;
-            for line in BufReader::new(f).lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(rec) = serde_json::from_str::<Record>(&line) {
-                    records.push(rec);
-                }
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .with_context(|| format!("cannot open manifest {}", path.display()))?;
-        Ok(ManifestWriter { file, records })
-    }
-
-    /// Appends one record and flushes.
-    pub fn push(&mut self, rec: Record) -> Result<()> {
-        let line = serde_json::to_string(&rec)?;
-        writeln!(self.file, "{line}")?;
-        self.file.flush()?;
-        self.records.push(rec);
-        Ok(())
-    }
-
-    /// Returns the records indexed by `rel` (last one wins).
-    pub fn by_rel(&self) -> HashMap<String, Record> {
-        self.records.iter().map(|r| (r.rel.clone(), r.clone())).collect()
-    }
-}
-
-/// Reads all records from a plaintext JSONL manifest file.
-pub fn read_manifest_file(path: &Path) -> Result<Vec<Record>> {
-    let f = std::fs::File::open(path)
-        .with_context(|| format!("cannot open manifest {}", path.display()))?;
-    let mut out = Vec::new();
-    for line in BufReader::new(f).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        out.push(serde_json::from_str::<Record>(&line).context("corrupt manifest line")?);
-    }
-    Ok(out)
 }
 
 /// Serializes records to JSONL bytes.
@@ -229,31 +149,4 @@ impl State {
 pub fn state_from_str(s: &str) -> Result<State> {
     let state: State = serde_json::from_str(s).context("corrupt .ripcord/state.json")?;
     Ok(state)
-}
-
-/// Writes state JSON to a folder-destination path.
-pub fn write_state_file(path: &Path, state: &State) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-/// Path of the local state file inside a folder destination.
-pub fn state_path(dest_root: &Path) -> PathBuf {
-    dest_root.join(".ripcord").join("state.json")
-}
-
-/// Path of the runs directory inside a folder destination.
-pub fn runs_dir(dest_root: &Path) -> PathBuf {
-    dest_root.join(".ripcord").join("runs")
-}
-
-/// Parses a run id into a sort key (run ids are timestamp-prefixed, so
-/// lexicographic order equals chronological order).
-pub fn run_id_sort_key(run_id: &str) -> &str {
-    run_id
 }

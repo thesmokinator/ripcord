@@ -214,16 +214,6 @@ impl ICloudDriveProvider {
         }
     }
 
-    /// Provider rooted at an explicit folder (tests / nonstandard setups).
-    pub fn with_root(root: PathBuf, timeout_secs: u64, include_hidden: bool) -> Self {
-        ICloudDriveProvider {
-            root,
-            timeout: Duration::from_secs(timeout_secs.max(1)),
-            include_hidden,
-            scan: std::sync::OnceLock::new(),
-        }
-    }
-
     fn scan(&self) -> &ScanResult {
         self.scan.get_or_init(|| collect_files(&self.root, self.include_hidden))
     }
@@ -477,31 +467,6 @@ impl SourceProvider for ICloudDriveProvider {
         });
         Box::new(error_items.chain(file_items))
     }
-}
-
-/// `Desktop`/`Documents` redirection check: when iCloud Desktop &
-/// Documents is enabled, those folders live inside `com~apple~CloudDocs`
-/// and must not be backed up twice. This helper lists the canonical
-/// `~/Desktop` and `~/Documents` paths when they are symlinks (or
-/// redirections) into the iCloud root, so callers can exclude them from
-/// folder sources.
-pub fn icloud_redirected_folders(home: &Path) -> Vec<PathBuf> {
-    let cloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
-    let mut out = Vec::new();
-    for name in ["Desktop", "Documents"] {
-        let p = home.join(name);
-        if let Ok(target) = std::fs::read_link(&p) {
-            let resolved = if target.is_absolute() {
-                target
-            } else {
-                p.parent().unwrap_or(home).join(target)
-            };
-            if resolved.starts_with(&cloud) {
-                out.push(p);
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

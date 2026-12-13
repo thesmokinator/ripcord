@@ -14,7 +14,6 @@
 //! the staging directory accumulates until consumed — see README.
 
 use anyhow::{Context, Result};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -382,9 +381,4 @@ pub fn create_helper_app(out_dir: &Path, configured: Option<&Path>) -> Result<Pa
         .stderr(std::process::Stdio::null())
         .status();
     Ok(app)
-}
-
-/// Writes a line to stderr (progress output; stdout stays machine-readable).
-pub fn progress(msg: &str) {
-    let _ = writeln!(std::io::stderr(), "{msg}");
 }

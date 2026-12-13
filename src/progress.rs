@@ -486,19 +486,6 @@ impl Progress {
         }
     }
 
-    /// Updates the live byte counter for the current file (downloaded,
-    /// encrypted, or uploaded bytes, depending on phase).
-    pub fn file_progress(&mut self, done: u64) {
-        if self.quiet {
-            return;
-        }
-        self.inner
-            .lock()
-            .unwrap()
-            .file_done
-            .store(done, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Shareable handle for reporting live per-file bytes from other
     /// threads (parallel multipart workers): stores into the same
     /// atomic counter the spinner reads.
