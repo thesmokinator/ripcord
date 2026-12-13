@@ -5,7 +5,9 @@
 //! incremental / mirrored modes, per-run manifests, resume after
 //! interruption, and optional age encryption of names and contents.
 
-use ripcord::{config, photos, run};
+use ripcord::{config, run};
+#[cfg(target_os = "macos")]
+use ripcord::photos;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
