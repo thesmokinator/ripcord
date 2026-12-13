@@ -1,36 +1,35 @@
 # ripcord
 
-Backup CLI for **iCloud Photos** and **iCloud Drive** to storage you control: local folders, attached drives, NAS, SMB/NFS mounts, and S3 buckets (including S3-compatible providers such as Backblaze B2, Wasabi, R2 or MinIO).
+Backup CLI for **iCloud Photos** and **iCloud Drive** to storage you control: local folders, attached drives, NAS / SMB / NFS mounts, and S3 or S3-compatible buckets (Backblaze B2, Wasabi, R2, MinIO, …).
 
-ripcord is written from scratch in Rust. It is not compatible with, and does not read, backups made by other tools: each destination holds a ripcord layout described below.
+ripcord is written from scratch in Rust. It does not read backups made by other tools; every destination holds a ripcord layout (see *Layout & encryption*).
 
 ## Highlights
 
-- **Multiple independent plans**, each with its own sources, destination, mode and encryption setting — e.g. encrypted Photos on a NAS, plain iCloud Drive files on S3.
-- **Modes**: `snapshot` (dated folder/prefix per run), `incremental` (single live tree), `mirrored` (deletions move to `Deleted/`).
-- **Hybrid on-disk model**: plain plans produce a normal, human-readable tree you can restore with Finder/`cp` alone; every run also writes a JSON manifest with hashes and per-item outcomes.
-- **Optional age encryption**: contents *and* names encrypted, with a standalone `restore.sh` shipped inside the backup (needs only the standard `age` CLI and `python3` to read a backup without ripcord). Encrypted plans are therefore **not** readable as plain files — that is the point.
-- **Resume**: interrupted runs keep an in-progress manifest and can be continued with `--resume`.
-- **iCloud Drive files are always downloaded** before copying; failures are recorded per item and summarized in the final report (exit code 2).
+- **Multiple independent plans**: each plan has its own sources, destination, mode, and encryption setting — e.g. encrypted Photos on a NAS, plain iCloud Drive files on S3.
+- **Three modes**: `snapshot`, `incremental`, `mirrored` (see *Modes*).
+- **Readable plain backups**: unencrypted plans are a normal file tree you can restore with Finder or `cp`, plus a JSON manifest per run.
+- **Optional age encryption**: contents *and* names encrypted (HMAC object names, encrypted manifest), with a standalone `restore.sh` in every encrypted backup.
+- **Resumable**: interrupted runs keep an in-progress manifest; continue with `--resume`.
+- **Tool-driven iCloud downloads**: placeholders are materialized by ripcord itself, with live progress and fail-fast errors instead of silent waits.
 
-## Build
+## Quick start
 
-Requires Rust 1.85+.
+Requires Rust 1.85+ (macOS only for the `photos` and `icloud-drive` sources; folder sources and S3 destinations work anywhere).
 
 ```sh
-cargo build --release
-# binary: target/release/ripcord
+cargo install --path .        # installs ~/.cargo/bin/ripcord
+ripcord init                  # sample config at ~/.config/ripcord/config.toml
+export RIPCORD_S3_ACCESS_KEY=...   # only if your config references it
+ripcord run --plan <name> --dry-run
+ripcord run --plan <name>
 ```
 
-The Photos source additionally needs Xcode Command Line Tools (`swiftc`) at runtime to build its small PhotoKit exporter helper (cached under `~/.cache/ripcord/`). macOS only for Photos and iCloud materialization; folder sources and S3 destinations work on any platform.
+The Photos source additionally needs Xcode Command Line Tools (`swiftc`) at runtime to build its small PhotoKit exporter (cached under `~/.cache/ripcord/`).
 
 ## Configuration
 
-Default path: `~/.config/ripcord/config.toml` (`--config` overrides). Generate a commented sample with:
-
-```sh
-ripcord init
-```
+Default path: `~/.config/ripcord/config.toml` (override with `--config`). `examples/b2.toml` shows the reference setup: encrypted Photos + Drive snapshot plans sharing one Backblaze B2 bucket under `photos/` and `drive/` prefixes.
 
 ```toml
 [[destinations]]
@@ -63,7 +62,7 @@ sources = ["photos"]
 [[plans]]
 name = "drive-s3"
 destination = "s3"
-mode = "incremental"
+mode = "mirrored"
 encrypt = false
 sources = ["icloud-drive"]
 exclude = ["__MACOSX/**"]
@@ -71,127 +70,122 @@ exclude = ["__MACOSX/**"]
 
 Notes:
 
-- SMB/NFS/NAS destinations are ordinary mounted paths — ripcord does not speak SMB or NFS itself.
-- Hidden files (any path component starting with `.`, e.g. `.DS_Store`, `._*` AppleDouble files, `.git/`) are skipped by default in every source. Set `include_hidden = true` on a plan (or once in `[settings]` for all plans) to keep them. Use `exclude` globs for a denylist of visible paths (e.g. `__MACOSX/**`).
-- Secrets are referenced by **environment variable name only** (`passphrase_env`, `access_key_env`, `secret_key_env`). Never paste credentials into the config file.
-- Sources: `photos` (Photos library originals), `icloud-drive` (the personal iCloud Drive folder, including Desktop/Documents when redirected there), or a `[[sources]]` folder id.
+- SMB/NFS/NAS destinations are ordinary mounted paths; ripcord does not speak SMB or NFS itself.
+- Secrets are referenced by **environment variable name only** (`passphrase_env`, `access_key_env`, `secret_key_env`; the S3 credential variables default to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`). Never paste credentials into the config file.
+- Sources: `photos`, `icloud-drive` (the personal iCloud Drive folder, including Desktop/Documents when redirected there), or a `[[sources]]` folder id.
+- Hidden files (any path component starting with `.`, e.g. `.DS_Store`, `._*`, `.git/`) are skipped by default in every source. Set `include_hidden = true` on a plan (or once in `[settings]`) to keep them; use `exclude` globs (`*` within a segment, `**` across segments) as a denylist for visible paths.
 
-## Usage
+## Commands
 
 ```sh
-ripcord list                                    # show plans/destinations
-ripcord run --plan photos-nas                   # run one plan
-ripcord run --all                               # run every plan in sequence
-ripcord run --plan drive-s3 --resume            # resume an interrupted run
-ripcord run --plan drive-s3 --dry-run           # preview only
-ripcord status                                  # last run per plan
-ripcord snapshots --plan photos-nas             # list runs/snapshots of a plan
-ripcord verify --plan photos-nas                # check manifest vs destination
-ripcord restore --plan photos-nas --out ~/restore
-ripcord restore --all --out ~/restore           # every plan, same output dir
-ripcord restore --plan photos-nas --run <run-id> --out ~/restore-old
-
-# retention: preview first, then apply
-ripcord prune --plan photos-nas --keep-last 7 --keep-daily 14
-ripcord prune --plan photos-nas --keep-last 7 --keep-daily 14 --yes
-
-# machine-readable output (progress stays on stderr)
-ripcord --json run --all
-ripcord --json status
+ripcord list                                        # plans and destinations
+ripcord run --plan <name>                           # one plan
+ripcord run --all                                   # every plan, in sequence
+ripcord run --plan <name> --resume                  # continue an interrupted run
+ripcord run --plan <name> --dry-run                 # preview (still downloads/exports locally)
+ripcord status                                      # last run per plan
+ripcord snapshots --plan <name>                     # runs/snapshots of a plan
+ripcord verify --plan <name>                        # manifest vs destination
+ripcord restore --plan <name> --out <dir>           # restore one plan
+ripcord restore --all --out <dir>                   # restore every plan into one tree
+ripcord restore --plan <name> --run <id> --out <dir>
+ripcord prune --plan <name> --keep-last 7 --keep-daily 14          # dry run
+ripcord prune --plan <name> --keep-last 7 --keep-daily 14 --yes    # apply
+ripcord helper-app --out ~/Applications             # macOS Photos TCC bundle
 ```
 
-Exit codes: `0` success, `1` fatal error, `2` run completed with per-item errors (details in the manifest and the printed report).
+Global flags: `--config <path>`, `--json` (machine-readable stdout; progress stays on stderr), `--quiet`.
 
-Progress is reported on stderr (a width-aware spinner with per-source counters on a terminal, periodic status lines otherwise; `--quiet` disables it). Item errors are also reported immediately — as persistent lines above the spinner on a terminal, as their own lines otherwise — in addition to the final report and the manifest. Stdout is never used for progress, so `--json` output stays machine-readable.
+Exit codes: `0` success, `1` fatal error, `2` run completed with per-item errors (details in the manifest and the final report).
 
-Scheduling: use `launchd` (or cron) to invoke `ripcord run --all` with the credential environment variables set. ripcord has no built-in daemon.
+## How a run works
+
+Files are processed **one at a time**, never all staged first (Photos is the exception, see below):
+
+1. Previous-run objects are existence-checked with a parallel HEAD pre-check (keep-alive connections; `RIPCORD_S3_HEAD_WORKERS`, default 4) — live `verifying X/Y` progress.
+2. The source is enumerated; iCloud items are materialized (downloaded) just before use, with the current file and downloaded bytes shown in the progress line.
+3. The file is hashed (SHA-256) and compared with the previous manifest: unchanged files are skipped or referenced, never re-uploaded.
+4. Changed/new files are optionally age-encrypted to a temp staging file, then uploaded (single PUT, or multipart above 64 MiB) and the staging file is deleted.
+5. Outcomes are appended to the run manifest every 50 items (crash-safe for `--resume`); state is saved at the end.
+
+Progress goes to stderr: a width-aware spinner with counters on a terminal (including a live count during the pre-check), periodic status lines otherwise. Item errors are reported immediately (persistent line above the spinner) *and* in the final report.
 
 ## Modes
 
 | | `incremental` | `mirrored` | `snapshot` |
 |---|---|---|---|
 | At the destination | One live tree, updated in place | Live tree plus `Deleted/` | One dated folder/prefix per run |
-| File deleted at the source | Left untouched at the destination (orphan) | Moved to `Deleted/…` | Absent from newer snapshots, present in older ones |
+| File deleted at the source | Left untouched (orphan) | Moved to `Deleted/…` | Absent from newer snapshots, present in older ones |
 | File modified at the source | Overwritten | Overwritten | New version in the new snapshot; old one intact |
 | Accidental mass deletion | Destination unaffected | Everything lands in `Deleted/`, recoverable | Next run is empty; earlier snapshots intact |
-| Restore | Copy the tree (no tool needed when unencrypted) | Copy the tree; deleted files are in `Deleted/` | Pick a run with `--run` and restore that point in time |
-| Storage cost | Minimal | One copy plus `Deleted/` orphans | Grows by changed files only (object stores reuse unchanged objects by reference) |
+| Restore | Copy the tree | Copy the tree; deleted files are in `Deleted/` | Pick a run with `--run` |
+| Storage cost | Minimal | One copy plus `Deleted/` orphans | Grows by changed files only (unchanged objects are referenced, not duplicated) |
 
 All three modes remain available because different people need different things; `snapshot` is the recommended default for irreplaceable data such as Photos.
 
+## Layout & encryption
+
+Plain incremental/mirrored destinations hold `Photos/…`, `Files/…`, and (mirrored) `Deleted/…`, plus `.ripcord/state.json` and per-run manifests under `.ripcord/runs/`. Plain snapshots put the same tree under `<run-id>/…`, hard-linking unchanged files on folder destinations; on S3 only new/changed objects are uploaded and unchanged entries reference the earlier object (`ref_key`).
+
+Encrypted plans (`encrypt = true`, passphrase from `passphrase_env`, default `RIPCORD_PASSPHRASE`) store age ciphertexts flat under `data/<hmac-of-original-path>`, an age-encrypted `manifest.jsonl.age`, and a plaintext restore kit (`RESTORE.md` + `restore.sh`, no secrets). Neither names nor contents are visible at rest — that is the point, so encrypted backups are *not* readable as plain files.
+
+Restoring encrypted backups: `ripcord restore` reads S3 destinations directly. The standalone kit needs only the `age` CLI and `python3` plus the passphrase, but for S3 you must first sync the backup prefix to a local folder.
+
 ## Retention (`prune`)
 
-`prune` applies to `snapshot` plans only. It keeps the newest N snapshots (`--keep-last`) plus the newest snapshot of each of the last D days (`--keep-daily`), and deletes everything else. The newest snapshot is always kept. Without `--yes`, prune is a dry run and deletes nothing.
+`prune` applies to `snapshot` plans only: it keeps the newest N snapshots (`--keep-last`) plus the newest snapshot of each of the last D days (`--keep-daily`), always keeps the newest overall, and is a dry run unless `--yes` is given.
 
 Safety rules:
 
 - Prune refuses to run while a plan run is in progress.
-- Objects referenced by any kept snapshot's manifest are never deleted, even when they physically live under an older snapshot's prefix (object-store snapshot reuse works by reference).
-- Never delete snapshot prefixes by hand: a newer snapshot may reference objects stored under an older one, and deleting them breaks restores. Always go through `prune`.
-
-## On-disk layout
-
-Plain incremental/mirrored:
-
-```
-<destination>/
-  Photos/2024/IMG_0001.HEIC
-  Files/Documents/contract.pdf
-  Deleted/...            (mirrored deletions)
-  .ripcord/state.json
-  .ripcord/runs/<run-id>.manifest.jsonl
-```
-
-Plain snapshot: same tree under `<destination>/<run-id>/...`, with hard links to the previous snapshot for unchanged files on filesystems that support them. S3 snapshots upload only new/changed objects; unchanged entries reference the earlier object from the manifest (`ref_key`).
-
-Encrypted (`encrypt = true`):
-
-```
-<destination>/                       (incremental: at root; snapshot: per run)
-  data/<hmac-of-original-path>       # age ciphertext
-  manifest.jsonl.age                 # age-encrypted JSONL manifest
-  RESTORE.md  restore.sh             # standalone restore kit (no secrets)
-```
-
-Object names are HMACs of the original relative paths: neither names nor contents are visible at rest. The restore kit needs the `age` CLI and `python3`, plus the plan passphrase.
+- Objects referenced by any kept snapshot's manifest are never deleted, even when they live under an older snapshot's prefix (object-store reuse is by reference).
+- Never delete snapshot prefixes by hand — newer snapshots may reference objects stored under older ones, and deleting them breaks restores. Always go through `prune`.
 
 ## iCloud Drive materialization
 
-Files that exist only as iCloud placeholders (`name.ext.icloud`) or as evicted items are downloaded by ripcord itself before copying:
+Files that exist only as placeholders (`name.ext.icloud`) or as evicted items are downloaded by ripcord itself:
 
 - At plan start, ripcord requests a recursive download of the iCloud Drive root, so the file-provider daemon fetches in parallel while the backup proceeds.
-- Per file, it asks `NSFileManager` to materialize the item (checking every error), with a checked `brctl download` retry on the parent folder. The progress line shows the file currently downloading and the bytes materialized so far.
-- If nothing changes for 60 seconds (placeholder still present, size and status unchanged) after both trigger attempts, the file fails fast with a clear error instead of waiting out the per-file timeout (`download_timeout_secs`, default 300 s).
+- Per file, it asks `NSFileManager` to materialize the item (checking every error), with a checked `brctl download` retry on the parent folder when nothing progresses.
+- If nothing changes for 60 seconds (placeholder present, size and status unchanged) after both attempts, the file fails fast with a clear error — no blind wait for the per-file timeout (`download_timeout_secs`, default 300 s; settable per plan or in `[settings]`).
 
-Any failure becomes an `error` manifest record and is listed in the final report; the run continues with the remaining files.
+Any failure becomes an `error` manifest record, is shown immediately, and is summarized in the final report; the run continues with the remaining files.
 
 ## Photos and TCC (macOS)
 
-PhotoKit export is done by a small embedded Swift helper compiled on first use. macOS may attribute the Photos permission to your terminal; to own the consent explicitly, build the helper bundle and grant access once:
+PhotoKit export is done by a small embedded Swift helper, compiled on first use. macOS may attribute the Photos permission to your terminal; to own the consent explicitly, build the helper bundle, run it once, and grant access in System Settings > Privacy & Security > Photos:
 
 ```sh
 ripcord helper-app --out ~/Applications
-~/Applications/RipcordHelper.app/Contents/MacOS/RipcordHelper --out /tmp/x   # expect a Photos prompt
-# then, in config.toml:
+~/Applications/RipcordHelper.app/Contents/MacOS/RipcordHelper --out /tmp/x
+# then in config.toml:
 # [settings]
 # photos_helper_path = "/Users/you/Applications/RipcordHelper.app/Contents/MacOS/RipcordHelper"
 ```
 
 **Staging note:** the exporter writes every original to a temporary directory under `$TMPDIR` first, together with its manifest; ripcord then uploads one asset at a time and deletes each staged file right after it is stored. Temporary disk use therefore starts at roughly the size of the whole export and shrinks during the upload. If a run is interrupted, staged files that were not yet uploaded remain in `$TMPDIR` until the next run or a manual cleanup.
 
+## Scheduling
+
+ripcord has no built-in daemon: invoke it from `launchd` or cron with the credential/passphrase environment variables set in the job's environment, e.g. `ripcord run --all`. A plan lock prevents overlapping runs of the same plan.
+
+## S3 notes
+
+- Above 64 MiB (override: `RIPCORD_S3_MULTIPART_THRESHOLD_MB`) uploads use multipart upload: 16 MiB minimum parts, growing so a file never exceeds ~9 000 parts (50 GiB ≈ 3 200 × 16 MiB; 300 GB ≈ 34 MiB parts). Parts are uploaded sequentially, each retried independently; failed uploads are aborted best-effort.
+- Transient failures (network errors, HTTP 408/429/5xx) are retried with exponential backoff and jitter (5 attempts) for every operation.
+- If a run is killed mid-multipart, the incomplete upload is left in the bucket until you abort it with the provider tools or a lifecycle rule.
+
 ## Limitations (v0.1)
 
-- S3 uploads above 64 MiB use multipart upload (16 MiB minimum parts, growing so a file never exceeds ~9 000 parts; override the threshold with `RIPCORD_S3_MULTIPART_THRESHOLD_MB`). Transient failures (network errors, HTTP 408/429/5xx) are retried with backoff. Before copying, the previous run's objects are existence-checked with a parallel HEAD pre-check over keep-alive connections (`RIPCORD_S3_HEAD_WORKERS`, default 4). If a run is killed mid-multipart, the incomplete upload is left in the bucket: abort it with the provider tools or a lifecycle rule.
-- Photos originals are staged through a temporary directory (deleted as they are copied); peak temp-disk use can approach the library size if the run is interrupted mid-export.
 - Hash-skip decisions trust size+mtime first, content hash second.
-- macOS only for `photos` and `icloud-drive` materialization.
-- No automatic scheduling daemon; invoke `ripcord run` from launchd/cron.
+- macOS only for `photos` and `icloud-drive` materialization; folder sources and S3 destinations work on any platform.
+- No parallel file uploads: one file at a time (multipart parts are sequential too).
 
 ## Development
 
 ```sh
-cargo test       # unit + end-to-end engine tests (folder destinations)
-cargo clippy     # lint
+cargo test                          # unit + end-to-end engine tests (folder destinations)
+cargo clippy --all-targets          # lint
 ```
 
 License: MIT.
