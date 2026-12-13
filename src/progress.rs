@@ -1,0 +1,347 @@
+//! Hand-rolled progress reporting for long-running backup operations.
+//!
+//! Design notes:
+//!
+//! - Output always goes to **stderr**, so stdout stays available for
+//!   `--json` results and pipelines.
+//! - On a terminal, a spinner line is redrawn in place by a small ticker
+//!   thread (it keeps animating while a single item — e.g. one slow
+//!   iCloud download — is in flight).
+//! - When stderr is not a terminal (redirected to a file or a pipe), no
+//!   thread runs; instead a plain status line is emitted every 100 items
+//!   or at most every 10 seconds, whichever comes first.
+//! - `--quiet` disables all progress output.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Spinner animation frames (braille).
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Mutable progress state shared with the ticker thread.
+struct Inner {
+    /// Plan name.
+    plan: String,
+    /// Current phase (`enumerating`, `backing up`).
+    phase: String,
+    /// Current source label.
+    source: String,
+    /// Total items in the current source, when known upfront.
+    total: Option<usize>,
+    /// Items processed in the current source.
+    done: usize,
+    /// Items downloaded from iCloud in the current source.
+    downloaded: usize,
+    /// Plaintext bytes copied in the current source.
+    bytes_copied: u64,
+    /// Items that errored in the current source.
+    errors: usize,
+    /// Relative path of the item being processed (for display).
+    current: String,
+    /// Run start time.
+    started: Instant,
+    /// Last non-TTY line emission.
+    last_line_emit: Instant,
+    /// Set when finished; the ticker thread exits.
+    finished: bool,
+}
+
+/// Formats a byte count with binary units.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Formats an elapsed duration as `MM:SS` (or `H:MM:SS` beyond an hour).
+pub fn fmt_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn truncate_tail(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let skip = s.chars().count() - (max_chars - 3);
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+/// Renders the one-line progress status for the current state.
+fn render(inner: &Inner, tty: bool) -> String {
+    let total = inner
+        .total
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| "…".to_string());
+    let elapsed = fmt_elapsed(inner.started.elapsed());
+    let current = if inner.current.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", inner.current)
+    };
+    if tty {
+        let frame = SPINNER[(inner.started.elapsed().as_millis() / 120) as usize % SPINNER.len()];
+        let mut line = format!(
+            "{frame} [{}] {} {} {}/{} · downloaded {} · {} copied · {} · errors {}{}",
+            inner.plan,
+            inner.phase,
+            inner.source,
+            inner.done,
+            total,
+            inner.downloaded,
+            human_bytes(inner.bytes_copied),
+            elapsed,
+            inner.errors,
+            current
+        );
+        // Keep the line within a sane terminal width by trimming the
+        // current-path tail first.
+        if line.chars().count() > 110 {
+            let without_current_len = line.chars().count() - current.chars().count();
+            let budget = 110usize.saturating_sub(without_current_len);
+            let trimmed = truncate_tail(&inner.current, budget);
+            line = format!(
+                "{frame} [{}] {} {} {}/{} · downloaded {} · {} copied · {} · errors {} · {}",
+                inner.plan,
+                inner.phase,
+                inner.source,
+                inner.done,
+                total,
+                inner.downloaded,
+                human_bytes(inner.bytes_copied),
+                elapsed,
+                inner.errors,
+                trimmed
+            );
+        }
+        line
+    } else {
+        format!(
+            "[{}] {} {}: {}/{} downloaded={} copied_bytes={} errors={} elapsed={}{}",
+            inner.plan,
+            inner.phase,
+            inner.source,
+            inner.done,
+            total,
+            inner.downloaded,
+            inner.bytes_copied,
+            inner.errors,
+            elapsed,
+            current
+        )
+    }
+}
+
+/// Progress reporter for one plan run.
+pub struct Progress {
+    inner: Arc<Mutex<Inner>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    tty: bool,
+    quiet: bool,
+}
+
+impl Progress {
+    /// Creates a reporter for `plan`. On a TTY a ticker thread animates
+    /// the spinner; otherwise status lines are emitted periodically from
+    /// [`Progress::item`]. `quiet` disables output entirely.
+    pub fn new(plan: &str, quiet: bool) -> Self {
+        use std::io::IsTerminal;
+        let tty = std::io::stderr().is_terminal() && !quiet;
+        let inner = Arc::new(Mutex::new(Inner {
+            plan: plan.to_string(),
+            phase: "starting".to_string(),
+            source: String::new(),
+            total: None,
+            done: 0,
+            downloaded: 0,
+            bytes_copied: 0,
+            errors: 0,
+            current: String::new(),
+            started: Instant::now(),
+            last_line_emit: Instant::now(),
+            finished: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = if tty {
+            let inner_t = Arc::clone(&inner);
+            let stop_t = Arc::clone(&stop);
+            Some(std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(120));
+                if stop_t.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut io = std::io::stderr().lock();
+                if let Ok(state) = inner_t.lock() {
+                    if state.finished {
+                        break;
+                    }
+                    let _ = write!(io, "\r\x1b[2K{}", render(&state, true));
+                    let _ = io.flush();
+                }
+            }))
+        } else {
+            None
+        };
+        Progress { inner, stop, handle, tty, quiet }
+    }
+
+    /// Marks the start of a source: resets per-source counters and, for
+    /// non-TTY output, emits an initial status line.
+    pub fn enumerating(&mut self, source: &str, total: Option<usize>) {
+        if self.quiet {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.phase = "enumerating".to_string();
+        inner.source = source.to_string();
+        inner.total = total;
+        inner.done = 0;
+        inner.downloaded = 0;
+        inner.bytes_copied = 0;
+        inner.errors = 0;
+        inner.current = String::new();
+        if !self.tty {
+            eprintln!("{}", render(&inner, false));
+            inner.last_line_emit = Instant::now();
+        }
+    }
+
+    /// Records one processed item and (off-TTY) emits a status line
+    /// every 100 items or 10 seconds.
+    pub fn item(&mut self, rel: &str, downloaded: bool, copied_bytes: u64, is_error: bool) {
+        if self.quiet {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.phase == "enumerating" {
+            inner.phase = "backing up".to_string();
+        }
+        inner.done += 1;
+        if downloaded {
+            inner.downloaded += 1;
+        }
+        inner.bytes_copied += copied_bytes;
+        if is_error {
+            inner.errors += 1;
+        }
+        inner.current = rel.to_string();
+        if !self.tty
+            && (inner.done % 100 == 0 || inner.last_line_emit.elapsed() >= Duration::from_secs(10))
+        {
+            eprintln!("{}", render(&inner, false));
+            inner.last_line_emit = Instant::now();
+        }
+    }
+
+    /// Stops the ticker and clears the spinner line (TTY only).
+    pub fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.finished = true;
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if self.tty {
+            eprint!("\r\x1b[2K");
+            let _ = std::io::stderr().flush();
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        // Best effort: signal the ticker to exit; an explicit finish()
+        // is preferred because it also clears the spinner line.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.finished = true;
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_inner() -> Inner {
+        Inner {
+            plan: "drive-b2".to_string(),
+            phase: "backing up".to_string(),
+            source: "Files".to_string(),
+            total: Some(4231),
+            done: 1204,
+            downloaded: 37,
+            bytes_copied: 812_000_000,
+            errors: 1,
+            current: "Files/Documents/contratto.pdf".to_string(),
+            started: Instant::now(),
+            last_line_emit: Instant::now(),
+            finished: false,
+        }
+    }
+
+    #[test]
+    fn human_bytes_units() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(2 * 1024 * 1024), "2.0 MiB");
+    }
+
+    #[test]
+    fn elapsed_format() {
+        assert_eq!(fmt_elapsed(Duration::from_secs(42)), "00:42");
+        assert_eq!(fmt_elapsed(Duration::from_secs(3661)), "1:01:01");
+    }
+
+    #[test]
+    fn render_shows_counters_and_current() {
+        let line = render(&sample_inner(), true);
+        assert!(line.contains("[drive-b2]"), "{line}");
+        assert!(line.contains("1204/4231"), "{line}");
+        assert!(line.contains("downloaded 37"), "{line}");
+        assert!(line.contains("contratto.pdf"), "{line}");
+        let plain = render(&sample_inner(), false);
+        assert!(plain.contains("downloaded=37"), "{plain}");
+    }
+
+    #[test]
+    fn render_truncates_long_current_path() {
+        let mut inner = sample_inner();
+        inner.current = format!("Files/{}", "a".repeat(300));
+        let line = render(&inner, true);
+        assert!(line.chars().count() <= 112, "len={} line={line}", line.chars().count());
+    }
+
+    #[test]
+    fn quiet_progress_is_inert() {
+        let mut p = Progress::new("p", true);
+        p.enumerating("Files", Some(3));
+        p.item("Files/a", true, 10, false);
+        p.finish();
+    }
+}

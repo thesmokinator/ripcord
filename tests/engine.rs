@@ -50,19 +50,19 @@ fn incremental_run_skip_and_update() {
     let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
     let plan = cfg.plans[0].clone();
 
-    let r1 = run_plan(&cfg, &plan, false, false).unwrap();
+    let r1 = run_plan(&cfg, &plan, false, false, false).unwrap();
     assert_eq!(r1.errors, 0);
     assert_eq!(r1.copied, 2);
     assert_eq!(std::fs::read_to_string(dest.join("docs/a.txt")).unwrap(), "hello");
     assert!(dest.join(".ripcord/state.json").exists());
 
-    let r2 = run_plan(&cfg, &plan, false, false).unwrap();
+    let r2 = run_plan(&cfg, &plan, false, false, false).unwrap();
     assert_eq!(r2.copied, 0);
     assert_eq!(r2.skipped, 2);
 
     // Change content (different length) -> recopied; other file skipped.
     write(&src.join("a.txt"), "hello changed, longer");
-    let r3 = run_plan(&cfg, &plan, false, false).unwrap();
+    let r3 = run_plan(&cfg, &plan, false, false, false).unwrap();
     assert_eq!(r3.copied, 1);
     assert_eq!(r3.skipped, 1);
     assert_eq!(std::fs::read_to_string(dest.join("docs/a.txt")).unwrap(), "hello changed, longer");
@@ -86,10 +86,10 @@ fn mirrored_moves_deletions_to_deleted() {
 
     let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Mirrored, false, None);
     let plan = cfg.plans[0].clone();
-    run_plan(&cfg, &plan, false, false).unwrap();
+    run_plan(&cfg, &plan, false, false, false).unwrap();
 
     std::fs::remove_file(src.join("gone.txt")).unwrap();
-    let r = run_plan(&cfg, &plan, false, false).unwrap();
+    let r = run_plan(&cfg, &plan, false, false, false).unwrap();
     assert_eq!(r.deleted, 1);
     assert!(!dest.join("docs/gone.txt").exists());
     assert_eq!(
@@ -108,11 +108,11 @@ fn snapshot_hardlinks_unchanged_files() {
 
     let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Snapshot, false, None);
     let plan = cfg.plans[0].clone();
-    let r1 = run_plan(&cfg, &plan, false, false).unwrap();
+    let r1 = run_plan(&cfg, &plan, false, false, false).unwrap();
     let snap1 = dest.join(&r1.run_id);
 
     write(&src.join("changing.bin"), "v2-longer");
-    let r2 = run_plan(&cfg, &plan, false, false).unwrap();
+    let r2 = run_plan(&cfg, &plan, false, false, false).unwrap();
     let snap2 = dest.join(&r2.run_id);
     assert_ne!(r1.run_id, r2.run_id);
 
@@ -150,7 +150,7 @@ fn encrypted_run_hides_names_and_restores() {
         Some("RIPCORD_IT_PASSPHRASE".to_string()),
     );
     let plan = cfg.plans[0].clone();
-    let r = run_plan(&cfg, &plan, false, false).unwrap();
+    let r = run_plan(&cfg, &plan, false, false, false).unwrap();
     assert_eq!(r.errors, 0);
     assert_eq!(r.copied, 1);
 
@@ -195,7 +195,7 @@ fn prune_removes_old_snapshots_and_keeps_latest_restorable() {
     for v in 1..=4 {
         last_content = format!("version-{v}-{}", "x".repeat(v * 4));
         write(&src.join("changing.bin"), &last_content);
-        let r = run_plan(&cfg, &plan, false, false).unwrap();
+        let r = run_plan(&cfg, &plan, false, false, false).unwrap();
         run_ids.push(r.run_id);
     }
     assert_eq!(run_ids.len(), 4);
@@ -242,7 +242,7 @@ fn dry_run_writes_nothing() {
     write(&src.join("a.txt"), "data");
     let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
     let plan = cfg.plans[0].clone();
-    let r = run_plan(&cfg, &plan, true, false).unwrap();
+    let r = run_plan(&cfg, &plan, true, false, false).unwrap();
     assert!(r.dry_run);
     assert_eq!(r.copied, 1);
     assert!(!dest.join("docs/a.txt").exists());

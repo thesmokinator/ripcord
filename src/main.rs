@@ -23,6 +23,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Suppress progress output.
+    #[arg(long, global = true)]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -195,7 +199,7 @@ fn real_main() -> Result<std::process::ExitCode> {
             let mut reports = Vec::new();
             let mut any_errors = false;
             for p in plans {
-                let report = run::run_plan(&cfg, p, *dry_run, *resume)?;
+                let report = run::run_plan(&cfg, p, *dry_run, *resume, cli.quiet)?;
                 any_errors |= report.errors > 0;
                 reports.push(report);
             }

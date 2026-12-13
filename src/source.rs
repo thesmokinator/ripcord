@@ -59,6 +59,11 @@ pub trait SourceProvider {
     fn label(&self) -> &str;
     /// Enumerates items (materializing iCloud/Photos content lazily).
     fn items(&self) -> Box<dyn Iterator<Item = SourceItem> + '_>;
+    /// Number of items to expect, when cheaply known upfront (used for
+    /// progress display). `None` means unknown/indeterminate.
+    fn count_hint(&self) -> Option<usize> {
+        None
+    }
 }
 
 fn rel_string(root: &Path, path: &Path) -> String {
@@ -113,6 +118,18 @@ pub struct FolderProvider {
     pub id: String,
     /// Folder to back up.
     pub root: PathBuf,
+    scan: std::sync::OnceLock<(Vec<PathBuf>, Vec<String>)>,
+}
+
+impl FolderProvider {
+    fn scan(&self) -> &(Vec<PathBuf>, Vec<String>) {
+        self.scan.get_or_init(|| collect_files(&self.root))
+    }
+
+    /// Creates a provider for `root` under destination folder `id`.
+    pub fn new(id: String, root: PathBuf) -> Self {
+        FolderProvider { id, root, scan: std::sync::OnceLock::new() }
+    }
 }
 
 impl SourceProvider for FolderProvider {
@@ -120,9 +137,14 @@ impl SourceProvider for FolderProvider {
         &self.id
     }
 
+    fn count_hint(&self) -> Option<usize> {
+        Some(self.scan().0.len())
+    }
+
     fn items(&self) -> Box<dyn Iterator<Item = SourceItem> + '_> {
-        let (files, errors) = collect_files(&self.root);
-        let error_items = errors.into_iter().map(|message| SourceItem::Error {
+        let (files, errors) = self.scan();
+        let files = files.clone();
+        let error_items = errors.clone().into_iter().map(|message| SourceItem::Error {
             label: self.id.clone(),
             rel: self.id.clone(),
             message,
@@ -150,6 +172,7 @@ pub struct ICloudDriveProvider {
     pub root: PathBuf,
     /// Per-file download timeout.
     pub timeout: Duration,
+    scan: std::sync::OnceLock<(Vec<PathBuf>, Vec<String>)>,
 }
 
 impl ICloudDriveProvider {
@@ -158,12 +181,21 @@ impl ICloudDriveProvider {
         ICloudDriveProvider {
             root: home.join("Library/Mobile Documents/com~apple~CloudDocs"),
             timeout: Duration::from_secs(timeout_secs.max(1)),
+            scan: std::sync::OnceLock::new(),
         }
     }
 
     /// Provider rooted at an explicit folder (tests / nonstandard setups).
     pub fn with_root(root: PathBuf, timeout_secs: u64) -> Self {
-        ICloudDriveProvider { root, timeout: Duration::from_secs(timeout_secs.max(1)) }
+        ICloudDriveProvider {
+            root,
+            timeout: Duration::from_secs(timeout_secs.max(1)),
+            scan: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn scan(&self) -> &(Vec<PathBuf>, Vec<String>) {
+        self.scan.get_or_init(|| collect_files(&self.root))
     }
 }
 
@@ -258,11 +290,16 @@ impl SourceProvider for ICloudDriveProvider {
         "Files"
     }
 
+    fn count_hint(&self) -> Option<usize> {
+        Some(self.scan().0.len())
+    }
+
     fn items(&self) -> Box<dyn Iterator<Item = SourceItem> + '_> {
         let root = self.root.clone();
         let timeout = self.timeout;
-        let (files, errors) = collect_files(&self.root);
-        let error_items = errors.into_iter().map(|message| SourceItem::Error {
+        let (files_owned, errors_owned) = self.scan();
+        let files = files_owned.clone();
+        let error_items = errors_owned.clone().into_iter().map(|message| SourceItem::Error {
             label: "Files".to_string(),
             rel: "Files".to_string(),
             message,

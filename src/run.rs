@@ -220,10 +220,10 @@ pub fn build_providers<'a>(
             }
             other => {
                 if let Some(folder) = cfg.folder_source(other) {
-                    providers.push(Box::new(FolderProvider {
-                        id: folder.id.clone(),
-                        root: folder.path.clone(),
-                    }));
+                    providers.push(Box::new(FolderProvider::new(
+                        folder.id.clone(),
+                        folder.path.clone(),
+                    )));
                 }
             }
         }
@@ -266,6 +266,7 @@ pub fn run_plan(
     plan: &Plan,
     dry_run: bool,
     resume: bool,
+    quiet: bool,
 ) -> Result<RunReport> {
     let dest = cfg
         .destination(&plan.destination)
@@ -331,6 +332,7 @@ pub fn run_plan(
     }
 
     let providers = build_providers(cfg, plan);
+    let mut progress = crate::progress::Progress::new(&plan.name, quiet);
     let stage = staging_dir()?;
     let mut report = RunReport {
         plan: plan.name.clone(),
@@ -368,10 +370,11 @@ pub fn run_plan(
     };
 
     for provider in &providers {
-        eprintln!("[{}] enumerating source '{}'", plan.name, provider.label());
+        progress.enumerating(provider.label(), provider.count_hint());
         for item in provider.items() {
             match item {
                 SourceItem::Error { rel, message, label } => {
+                    progress.item(&rel, false, 0, true);
                     let name = record_name(plan, passphrase.as_deref(), &rel);
                     records.push(Record::error(&label, &rel, &name, &message));
                     report.errors += 1;
@@ -380,10 +383,12 @@ pub fn run_plan(
                 }
                 SourceItem::File(file) => {
                     if is_excluded(&plan.exclude, &file.rel) {
+                        progress.item(&file.rel, false, 0, false);
                         continue;
                     }
                     seen_rels.insert(file.rel.clone());
                     if done_rels.contains(&file.rel) {
+                        progress.item(&file.rel, file.downloaded, 0, false);
                         continue; // already recorded by the interrupted run
                     }
                     let outcome = process_file(
@@ -414,9 +419,16 @@ pub fn run_plan(
                                 }
                                 Status::Deleted => report.deleted += 1,
                             }
+                            progress.item(
+                                &rec.rel,
+                                rec.downloaded,
+                                if rec.status == Status::Copied { rec.size } else { 0 },
+                                rec.status == Status::Error,
+                            );
                             records.push(rec);
                         }
                         Err(e) => {
+                            progress.item(&file.rel, file.downloaded, 0, true);
                             let name = record_name(plan, passphrase.as_deref(), &file.rel);
                             records.push(Record::error(
                                 &file.source_label,
@@ -507,6 +519,7 @@ pub fn run_plan(
         save_state(store.as_ref(), &state)?;
     }
     let _ = std::fs::remove_dir_all(&stage);
+    progress.finish();
     Ok(report)
 }
 

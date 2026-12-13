@@ -7,6 +7,7 @@ pub mod encrypt;
 pub mod macos;
 pub mod manifest;
 pub mod photos;
+pub mod progress;
 pub mod run;
 pub mod s3;
 pub mod source;
