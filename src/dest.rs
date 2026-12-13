@@ -416,7 +416,7 @@ impl Store for S3Store {
             extra.push(("x-amz-server-side-encryption".to_string(), sse.clone()));
         }
         let mut session = crate::s3::MultipartUpload::new(
-            self.client.clone(), &key, &extra, part_size, on_progress,
+            self.client.clone(), &key, &extra, part_size, on_progress, None,
         )?;
         let result = crate::encrypt::encrypt_streaming(passphrase, src, &mut session, None);
         match result {

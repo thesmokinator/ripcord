@@ -244,6 +244,58 @@ pub struct S3Client {
     pub agent: ureq::Agent,
 }
 
+/// Parallel part-upload worker count from
+/// `RIPCORD_S3_UPLOAD_WORKERS` (default 4, clamp 1..=16).
+fn upload_workers() -> usize {
+    std::env::var("RIPCORD_S3_UPLOAD_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
+
+/// Persisted resume state for one multipart upload (local cache file).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ResumeState {
+    /// Full destination key.
+    pub key: String,
+    /// Server-side upload id.
+    pub upload_id: String,
+    /// Part size in bytes.
+    pub part_size: u64,
+    /// Source fingerprint (size:mtime-secs) this state belongs to.
+    pub fingerprint: String,
+    /// Unix seconds when the upload was created.
+    pub created_unix: u64,
+    /// Completed parts as `(part_number, etag)` pairs.
+    pub parts: Vec<(u64, String)>,
+}
+
+/// Where/how to persist resume state for an upload.
+pub struct ResumeSpec {
+    /// State file path.
+    pub path: std::path::PathBuf,
+    /// Source fingerprint the state is valid for.
+    pub fingerprint: String,
+}
+
+fn persist_resume_state(path: &Path, state: &ResumeState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(state)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// A streaming multipart upload session with parallel part upload.
 ///
 /// Bytes written through [`std::io::Write`] are buffered into
@@ -253,11 +305,15 @@ pub struct S3Client {
 /// upload with parts listed in ascending part-number order.
 /// `on_progress` receives cumulative uploaded bytes as parts finish.
 ///
-/// Worker count: `RIPCORD_S3_UPLOAD_WORKERS` (default 4, clamp 1..16),
-/// further reduced for very large parts so queued + in-flight part
-/// memory stays bounded (~512 MiB worst case). Dropping the session
-/// without `finish` leaves the upload incomplete (abort it explicitly
-/// via [`MultipartUpload::abort`] on error paths).
+/// With a [`ResumeSpec`], completed parts are persisted to a local
+/// state file and the server-side upload is kept open on failure, so a
+/// later run of the same (unchanged) source file resumes instead of
+/// restarting — plain uploads only in practice: encrypted streams use
+/// a fresh random age stream per attempt and cannot resume parts.
+///
+/// Dropping the session without `finish` leaves the upload incomplete;
+/// call [`MultipartUpload::abort`] on error paths if it should be
+/// discarded immediately.
 pub(crate) struct MultipartUpload {
     client: S3Client,
     key: String,
@@ -270,37 +326,91 @@ pub(crate) struct MultipartUpload {
     workers: Vec<std::thread::JoinHandle<()>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-}
-
-/// Parallel part-upload worker count from
-/// `RIPCORD_S3_UPLOAD_WORKERS` (default 4, clamp 1..=16).
-fn upload_workers() -> usize {
-    std::env::var("RIPCORD_S3_UPLOAD_WORKERS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(4)
-        .clamp(1, 16)
+    uploaded: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    on_progress: Option<crate::dest::ProgressHandle>,
+    resumed_parts: Vec<(u64, String)>,
+    skip_parts: std::collections::HashSet<u64>,
+    resume_state: Option<std::sync::Arc<std::sync::Mutex<ResumeState>>>,
+    resume_path: Option<std::path::PathBuf>,
 }
 
 impl MultipartUpload {
-    /// Creates a new multipart upload. `extra` headers (e.g. content
-    /// type, SSE) are sent on the create request and apply to the
-    /// completed object.
+    /// Creates (or resumes, when `resume` matches a live server-side
+    /// upload) a multipart upload. `extra` headers (e.g. content type,
+    /// SSE) are sent on the create request and apply to the completed
+    /// object.
     pub fn new(
         client: S3Client,
         key: &str,
         extra: &[(String, String)],
         part_size: u64,
         on_progress: Option<crate::dest::ProgressHandle>,
+        resume: Option<ResumeSpec>,
     ) -> Result<Self> {
-        let resp = client.request(
-            "POST", key,
-            &[("uploads".to_string(), String::new())],
-            extra, &sha256_hex(b""), None, None,
-        )?;
-        let xml = resp.into_string().unwrap_or_default();
-        let upload_id = extract_first(&xml, "UploadId")
-            .with_context(|| format!("S3 CreateMultipartUpload for {key} returned no UploadId: {xml}"))?;
+        // Resume attempt: a fresh-enough local state whose upload the
+        // server still knows. Server part list is authoritative.
+        let mut resumed_parts: Vec<(u64, String)> = Vec::new();
+        let mut skip_parts: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut upload_id_opt: Option<String> = None;
+        let mut state_arc: Option<std::sync::Arc<std::sync::Mutex<ResumeState>>> = None;
+        if let Some(spec) = &resume {
+            if let Ok(text) = std::fs::read_to_string(&spec.path) {
+                if let Ok(st) = serde_json::from_str::<ResumeState>(&text) {
+                    let fresh = now_unix().saturating_sub(st.created_unix) < 7 * 86_400;
+                    if fresh
+                        && st.part_size == part_size
+                        && st.fingerprint == spec.fingerprint
+                        && st.key == key
+                    {
+                        match client.list_parts(key, &st.upload_id) {
+                            Ok(server_parts) => {
+                                for (n, etag, _size) in server_parts {
+                                    skip_parts.insert(n);
+                                    resumed_parts.push((n, etag));
+                                }
+                                upload_id_opt = Some(st.upload_id.clone());
+                                state_arc = Some(std::sync::Arc::new(std::sync::Mutex::new(st)));
+                            }
+                            Err(_) => {
+                                // Upload expired/gone server-side: discard it.
+                                let _ = client.request(
+                                    "DELETE", key,
+                                    &[("uploadId".to_string(), st.upload_id.clone())],
+                                    &[], &sha256_hex(b""), None, None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let upload_id = match upload_id_opt {
+            Some(id) => id,
+            None => {
+                let resp = client.request(
+                    "POST", key,
+                    &[("uploads".to_string(), String::new())],
+                    extra, &sha256_hex(b""), None, None,
+                )?;
+                let xml = resp.into_string().unwrap_or_default();
+                let id = extract_first(&xml, "UploadId").with_context(|| {
+                    format!("S3 CreateMultipartUpload for {key} returned no UploadId: {xml}")
+                })?;
+                if let Some(spec) = &resume {
+                    let st = ResumeState {
+                        key: key.to_string(),
+                        upload_id: id.clone(),
+                        part_size,
+                        fingerprint: spec.fingerprint.clone(),
+                        created_unix: now_unix(),
+                        parts: Vec::new(),
+                    };
+                    let _ = persist_resume_state(&spec.path, &st);
+                    state_arc = Some(std::sync::Arc::new(std::sync::Mutex::new(st)));
+                }
+                id
+            }
+        };
 
         // Bound total in-flight + queued part memory (~512 MiB worst
         // case): reduce parallelism for very large parts.
@@ -313,6 +423,8 @@ impl MultipartUpload {
         let error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         let uploaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let task_rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let resume_path: Option<std::path::PathBuf> =
+            resume.as_ref().map(|s| s.path.clone());
         let mut workers = Vec::new();
         for _ in 0..effective {
             let rx = std::sync::Arc::clone(&task_rx);
@@ -324,6 +436,8 @@ impl MultipartUpload {
             let error_w = std::sync::Arc::clone(&error);
             let uploaded_w = std::sync::Arc::clone(&uploaded);
             let progress_w = on_progress.clone();
+            let state_w = state_arc.clone();
+            let path_w = resume_path.clone();
             workers.push(std::thread::spawn(move || loop {
                 let part = match rx.lock() {
                     Ok(guard) => guard.recv(),
@@ -353,6 +467,12 @@ impl MultipartUpload {
                         if let Some(cb) = &progress_w {
                             cb(total);
                         }
+                        if let (Some(state), Some(path)) = (&state_w, &path_w) {
+                            if let Ok(mut guard) = state.lock() {
+                                guard.parts.push((number, etag.clone()));
+                                let _ = persist_resume_state(path, &guard);
+                            }
+                        }
                         let _ = res.send((number, etag));
                     }
                     Err(e) => {
@@ -380,6 +500,12 @@ impl MultipartUpload {
             workers,
             cancel,
             error,
+            uploaded,
+            on_progress,
+            resumed_parts,
+            skip_parts,
+            resume_state: state_arc,
+            resume_path,
         })
     }
 
@@ -391,20 +517,39 @@ impl MultipartUpload {
         );
     }
 
-    /// Aborts the upload (best effort): workers are cancelled and
-    /// joined, uploaded parts are discarded server-side and not billed.
+    /// The first worker failure, if any — this is the real cause behind
+    /// a cancellation, unlike the generic "cancelled" message.
+    fn failure_error(&self) -> std::io::Error {
+        let msg = self
+            .error
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+            .unwrap_or_else(|| "multipart upload cancelled".to_string());
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, msg)
+    }
+
+    /// Stops the workers and joins them. With resume state the
+    /// server-side upload and its local state file are kept so a later
+    /// run can resume; without one the upload is deleted server-side.
     pub fn abort(&mut self) {
         self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.tx.take();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
-        self.abort_delete();
+        if self.resume_state.is_none() {
+            self.abort_delete();
+            if let Some(p) = &self.resume_path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     /// Flushes the final partial part (if any), drains the worker pool,
-    /// and completes the upload. On any part failure the upload is
-    /// aborted and the first error is returned.
+    /// and completes the upload. On any part failure the first worker
+    /// error is returned; the server-side upload is aborted unless it
+    /// is resumable (then it is left open for the next run).
     pub fn finish(mut self) -> Result<()> {
         if !self.buffer.is_empty() {
             let part = std::mem::take(&mut self.buffer);
@@ -419,14 +564,17 @@ impl MultipartUpload {
             let _ = handle.join();
         }
         if let Some(msg) = self.error.lock().map(|s| s.clone()).unwrap_or_default() {
-            self.abort_delete();
+            if self.resume_state.is_none() {
+                self.abort_delete();
+            }
             anyhow::bail!("{msg}");
         }
-        let mut parts: Vec<(u64, String)> = match self.results_rx.take() {
-            Some(rx) => rx.into_iter().collect(),
-            None => Vec::new(),
-        };
+        let mut parts: Vec<(u64, String)> = std::mem::take(&mut self.resumed_parts);
+        if let Some(rx) = self.results_rx.take() {
+            parts.extend(rx);
+        }
         parts.sort_by_key(|(number, _)| *number);
+        parts.dedup_by_key(|(number, _)| *number);
         if parts.is_empty() {
             self.abort_delete();
             anyhow::bail!("multipart upload for {} finished with no parts", self.key);
@@ -449,6 +597,9 @@ impl MultipartUpload {
         if body.contains("<Error>") {
             anyhow::bail!("S3 CompleteMultipartUpload for {} failed: {body}", self.key);
         }
+        if let Some(p) = &self.resume_path {
+            let _ = std::fs::remove_file(p);
+        }
         Ok(())
     }
 }
@@ -456,29 +607,33 @@ impl MultipartUpload {
 impl std::io::Write for MultipartUpload {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "multipart upload cancelled",
-            ));
+            return Err(self.failure_error());
         }
         self.buffer.extend_from_slice(buf);
         while self.buffer.len() >= self.part_size as usize {
             if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "multipart upload cancelled",
-                ));
+                return Err(self.failure_error());
             }
             let part: Vec<u8> = self.buffer.drain(..self.part_size as usize).collect();
             self.next_number += 1;
             let number = self.next_number;
+            if self.skip_parts.contains(&number) {
+                // Already uploaded by a previous attempt: account the
+                // bytes and move on without re-sending.
+                let total = self.uploaded.fetch_add(
+                    part.len() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) + part.len() as u64;
+                if let Some(cb) = &self.on_progress {
+                    cb(total);
+                }
+                continue;
+            }
             let tx = self
                 .tx
                 .as_ref()
                 .expect("part sender is taken only by finish/abort");
-            tx.send((number, part)).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "multipart upload workers gone")
-            })?;
+            tx.send((number, part)).map_err(|_| self.failure_error())?;
         }
         Ok(buf.len())
     }
@@ -627,6 +782,45 @@ impl S3Client {
         }
     }
 
+    /// Lists parts of an in-progress multipart upload:
+    /// `(part_number, etag, size)` triples in server order.
+    pub fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<(u64, String, u64)>> {
+        let resp = self.request(
+            "GET", key,
+            &[("uploadId".to_string(), upload_id.to_string())],
+            &[], &sha256_hex(b""), None, None,
+        )?;
+        let xml = resp.into_string().unwrap_or_default();
+        let mut out = Vec::new();
+        for segment in xml.split("<Part>") {
+            let Some(number) = extract_first(segment, "PartNumber")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let etag = extract_first(segment, "ETag").unwrap_or_default();
+            let size = extract_first(segment, "Size")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            out.push((number, etag, size));
+        }
+        Ok(out)
+    }
+
+    /// Local resume-state location for a multipart upload of `key`
+    /// (full key) for source fingerprint `fingerprint`.
+    pub fn resume_path_for(&self, key: &str, fingerprint: &str) -> ResumeSpec {
+        let digest = sha256_hex(
+            format!("{}|{}|{}|{}", self.endpoint, self.bucket, key, fingerprint).as_bytes(),
+        );
+        ResumeSpec {
+            path: crate::photos::cache_dir()
+                .join("multipart")
+                .join(format!("{digest}.json")),
+            fingerprint: fingerprint.to_string(),
+        }
+    }
+
     /// Uploads a local file to a destination-relative key. Files above
     /// the multipart threshold use S3 multipart upload (with per-part
     /// retry); smaller files use a single PUT.
@@ -636,7 +830,9 @@ impl S3Client {
 
     /// Like [`S3Client::put_file`], reporting cumulative uploaded bytes
     /// through `progress` (per completed part for multipart uploads;
-    /// once at the end for single-part uploads).
+    /// once at the end for single-part uploads). Multipart uploads are
+    /// resumable: completed parts are persisted locally and a later
+    /// run of the same unchanged source file skips re-uploading them.
     pub fn put_file_progress(
         &self,
         rel_key: &str,
@@ -648,12 +844,21 @@ impl S3Client {
         if let Some(sse) = &self.server_side_encryption {
             extra.push(("x-amz-server-side-encryption".to_string(), sse.clone()));
         }
-        let size = std::fs::metadata(local_path)
-            .with_context(|| format!("cannot stat {}", local_path.display()))?
-            .len();
+        let metadata = std::fs::metadata(local_path)
+            .with_context(|| format!("cannot stat {}", local_path.display()))?;
+        let size = metadata.len();
         if let Some((part_size, _count)) = multipart_plan(size, multipart_threshold()) {
-            let mut session =
-                MultipartUpload::new(self.clone(), &key, &extra, part_size, progress)?;
+            let mtime_secs = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let fingerprint = format!("{size}:{mtime_secs}");
+            let resume = self.resume_path_for(&key, &fingerprint);
+            let mut session = MultipartUpload::new(
+                self.clone(), &key, &extra, part_size, progress, Some(resume),
+            )?;
             let result = (|| -> Result<()> {
                 let mut reader = std::io::BufReader::new(
                     std::fs::File::open(local_path)
@@ -955,5 +1160,58 @@ mod tests {
         );
         let msg = format!("{:#}", result.unwrap_err());
         assert!(msg.contains("after 3 attempts"), "{msg}");
+    }
+
+    fn dummy_client() -> S3Client {
+        S3Client {
+            endpoint: "http://127.0.0.1:9".to_string(),
+            bucket: "b".to_string(),
+            region: "us-east-1".to_string(),
+            prefix: String::new(),
+            access_key: "ak".to_string(),
+            secret_key: "sk".to_string(),
+            session_token: None,
+            server_side_encryption: None,
+            agent: ureq::Agent::new(),
+        }
+    }
+
+    #[test]
+    fn cancelled_write_embeds_worker_error() {
+        use std::io::Write as _;
+        let mut session = MultipartUpload {
+            client: dummy_client(),
+            key: "k".to_string(),
+            upload_id: "u".to_string(),
+            part_size: 16,
+            buffer: Vec::new(),
+            next_number: 0,
+            tx: None,
+            results_rx: None,
+            workers: Vec::new(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            error: std::sync::Arc::new(std::sync::Mutex::new(Some(
+                "S3 PUT k failed: HTTP 500 boom".to_string(),
+            ))),
+            uploaded: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            on_progress: None,
+            resumed_parts: Vec::new(),
+            skip_parts: std::collections::HashSet::new(),
+            resume_state: None,
+            resume_path: None,
+        };
+        let err = session.write(b"data").unwrap_err();
+        assert!(err.to_string().contains("HTTP 500 boom"), "{err}");
+    }
+
+    #[test]
+    fn resume_path_is_deterministic_per_fingerprint() {
+        let client = dummy_client();
+        let a = client.resume_path_for("bucket/key", "123:45");
+        let b = client.resume_path_for("bucket/key", "123:45");
+        let c = client.resume_path_for("bucket/key", "999:45");
+        assert_eq!(a.path, b.path);
+        assert_ne!(a.path, c.path);
+        assert_eq!(a.fingerprint, "123:45");
     }
 }
