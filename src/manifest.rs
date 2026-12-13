@@ -60,7 +60,7 @@ pub struct Record {
     /// SHA-256 of the plaintext content (hex), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// Source modification time (unix seconds), when known.
+/// Source modification time (unix milliseconds), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime: Option<i64>,
     /// Outcome of this item.

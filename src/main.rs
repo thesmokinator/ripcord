@@ -66,9 +66,12 @@ enum Command {
     },
     /// Restore a run into a local directory.
     Restore {
-        /// Plan name.
+        /// Plan name (omit with --all).
         #[arg(long)]
-        plan: String,
+        plan: Option<String>,
+        /// Restore every plan into the same output directory, in sequence.
+        #[arg(long, conflicts_with = "plan")]
+        all: bool,
         /// Output directory.
         #[arg(long)]
         out: PathBuf,
@@ -78,6 +81,28 @@ enum Command {
         /// Environment variable holding the passphrase (encrypted plans).
         #[arg(long)]
         passphrase_env: Option<String>,
+    },
+    /// List recorded runs/snapshots of a plan.
+    Snapshots {
+        /// Plan name.
+        #[arg(long)]
+        plan: String,
+    },
+    /// Delete snapshot objects outside the retention policy.
+    /// Without --yes this is a dry run.
+    Prune {
+        /// Plan name (snapshot mode only).
+        #[arg(long)]
+        plan: String,
+        /// Always keep the newest N snapshots.
+        #[arg(long)]
+        keep_last: Option<usize>,
+        /// Additionally keep the newest snapshot of each of the last D days.
+        #[arg(long)]
+        keep_daily: Option<usize>,
+        /// Actually delete (default: preview only).
+        #[arg(long)]
+        yes: bool,
     },
     /// List configured destinations and plans.
     List,
@@ -271,20 +296,76 @@ fn real_main() -> Result<std::process::ExitCode> {
                 std::process::ExitCode::from(2)
             })
         }
-        Command::Restore { plan, out, run, passphrase_env } => {
+        Command::Restore { plan, all, out, run, passphrase_env } => {
+            let (cfg, _) = load_cfg(&cli)?;
+            let plans: Vec<&config::Plan> = if *all {
+                cfg.plans.iter().collect()
+            } else {
+                let name = plan.as_deref().context("specify --plan <name> or --all")?;
+                vec![cfg.plan(name).with_context(|| format!("unknown plan '{name}'"))?]
+            };
+            let passphrase = passphrase_env.as_ref().and_then(|var| std::env::var(var).ok());
+            let mut results = Vec::new();
+            for p in &plans {
+                let count = run::restore_plan(&cfg, p, out, run.as_deref(), passphrase.as_deref())?;
+                results.push(serde_json::json!({
+                    "plan": p.name, "out": out.display().to_string(), "files": count
+                }));
+                if !cli.json {
+                    println!("{}: restored {count} file(s) into {}", p.name, out.display());
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            }
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        Command::Snapshots { plan } => {
             let (cfg, _) = load_cfg(&cli)?;
             let p = cfg.plan(plan).with_context(|| format!("unknown plan '{plan}'"))?;
-            let passphrase = passphrase_env.as_ref().and_then(|var| std::env::var(var).ok());
-            let count = run::restore_plan(&cfg, p, out, run.as_deref(), passphrase.as_deref())?;
+            let runs = run::list_runs(&cfg, p)?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "plan": plan, "out": out.display().to_string(), "files": count
+                        "plan": plan, "mode": p.mode.as_str(), "runs": runs
                     }))?
                 );
             } else {
-                println!("{plan}: restored {count} file(s) into {}", out.display());
+                if runs.is_empty() {
+                    println!("{plan}: no runs recorded at its destination");
+                }
+                for r in &runs {
+                    println!(
+                        "{}{} entries={} bytes={}",
+                        r.run_id,
+                        if r.is_latest { " (latest)" } else { "" },
+                        r.entries.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                        r.bytes.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+                    );
+                }
+            }
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        Command::Prune { plan, keep_last, keep_daily, yes } => {
+            let (cfg, _) = load_cfg(&cli)?;
+            let p = cfg.plan(plan).with_context(|| format!("unknown plan '{plan}'"))?;
+            let report = run::prune_plan(&cfg, p, *keep_last, *keep_daily, *yes)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}: {} keep={:?} remove={:?} objects={} protected_refs={}",
+                    report.plan,
+                    if report.dry_run { "DRY-RUN" } else { "PRUNED" },
+                    report.kept,
+                    report.removed,
+                    report.objects_deleted,
+                    report.protected_references
+                );
+                if report.dry_run {
+                    println!("dry run: nothing deleted (pass --yes to apply)");
+                }
             }
             Ok(std::process::ExitCode::SUCCESS)
         }

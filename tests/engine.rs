@@ -180,6 +180,61 @@ fn encrypted_run_hides_names_and_restores() {
 }
 
 #[test]
+fn prune_removes_old_snapshots_and_keeps_latest_restorable() {
+    use ripcord::run::prune_plan;
+    let root = temp_root("prune");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("stable.bin"), "stable-content");
+    write(&src.join("changing.bin"), "v0");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Snapshot, false, None);
+    let plan = cfg.plans[0].clone();
+    let mut run_ids = Vec::new();
+    let mut last_content = String::new();
+    for v in 1..=4 {
+        last_content = format!("version-{v}-{}", "x".repeat(v * 4));
+        write(&src.join("changing.bin"), &last_content);
+        let r = run_plan(&cfg, &plan, false, false).unwrap();
+        run_ids.push(r.run_id);
+    }
+    assert_eq!(run_ids.len(), 4);
+
+    // Dry run reports but deletes nothing.
+    let dry = prune_plan(&cfg, &plan, Some(2), None, false).unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.kept.len(), 2);
+    assert_eq!(dry.removed.len(), 2);
+    for id in &dry.removed {
+        assert!(dest.join(id).exists(), "dry run must not delete");
+    }
+
+    // Apply: oldest two snapshots go, newest two stay fully restorable.
+    let applied = prune_plan(&cfg, &plan, Some(2), None, true).unwrap();
+    assert!(!applied.dry_run);
+    assert_eq!(applied.removed, dry.removed);
+    for id in &applied.removed {
+        assert!(!dest.join(id).exists(), "pruned snapshot dir should be gone: {id}");
+    }
+    for id in &applied.kept {
+        assert!(dest.join(id).exists());
+    }
+
+    let out = root.join("out");
+    let n = restore_plan(&cfg, &plan, &out, None, None).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(std::fs::read_to_string(out.join("docs/stable.bin")).unwrap(), "stable-content");
+    assert_eq!(
+        std::fs::read_to_string(out.join("docs/changing.bin")).unwrap(),
+        last_content
+    );
+
+    // State no longer lists removed snapshots.
+    let runs = ripcord::run::list_runs(&cfg, &plan).unwrap();
+    assert_eq!(runs.len(), 2);
+}
+
+#[test]
 fn dry_run_writes_nothing() {
     let root = temp_root("dry");
     let src = root.join("src");

@@ -235,9 +235,9 @@ fn is_excluded(patterns: &[String], rel: &str) -> bool {
     patterns.iter().any(|p| glob_match(p, rel))
 }
 
-fn unix_secs(t: Option<SystemTime>) -> Option<i64> {
+fn unix_millis(t: Option<SystemTime>) -> Option<i64> {
     t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_millis() as i64)
 }
 
 /// Staging directory for objects being encrypted before upload.
@@ -542,7 +542,7 @@ fn process_file(
         name: name.clone(),
         size: file.size,
         sha256: None,
-        mtime: unix_secs(file.mtime),
+        mtime: unix_millis(file.mtime),
         status: Status::Copied,
         error: None,
         ref_key: None,
@@ -734,4 +734,284 @@ pub fn verify_plan(
         }
     }
     Ok(problems)
+}
+
+/// Information about one stored run of a plan.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunInfo {
+    /// Run/snapshot identifier.
+    pub run_id: String,
+    /// Whether this is the plan's most recent run.
+    pub is_latest: bool,
+    /// Manifest entry count, when the manifest could be read.
+    pub entries: Option<usize>,
+    /// Sum of plaintext sizes in the manifest, when readable.
+    pub bytes: Option<u64>,
+}
+
+/// Lists the runs (snapshots, for snapshot plans) recorded for a plan at
+/// its destination, oldest first. Manifest-derived counts are included
+/// when readable (encrypted manifests need the plan passphrase env var).
+pub fn list_runs(cfg: &Config, plan: &Plan) -> Result<Vec<RunInfo>> {
+    let dest = cfg.destination(&plan.destination).context("unknown destination")?;
+    let store = open_store(dest)?;
+    let state = load_state(store.as_ref())?;
+    let Some(ps) = state.plans.get(&plan.name) else {
+        return Ok(Vec::new());
+    };
+    let mut ids = ps.snapshots.clone();
+    if let Some(last) = &ps.last_run {
+        if !ids.contains(last) {
+            ids.push(last.clone());
+        }
+    }
+    let passphrase = plan.passphrase().ok().flatten();
+    let latest = ps.last_run.clone();
+    let mut out = Vec::new();
+    for id in ids {
+        let (entries, bytes) = match load_manifest(store.as_ref(), &id, plan.mode, plan.encrypt, passphrase.as_deref()) {
+            Ok(Some(records)) => {
+                let bytes = records.iter().filter(|r| r.status != Status::Error).map(|r| r.size).sum();
+                (Some(records.len()), Some(bytes))
+            }
+            _ => (None, None),
+        };
+        out.push(RunInfo {
+            is_latest: latest.as_deref() == Some(id.as_str()),
+            run_id: id,
+            entries,
+            bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// Outcome of a prune operation.
+#[derive(Debug, Clone, Serialize)]
+pub struct PruneReport {
+    /// Plan name.
+    pub plan: String,
+    /// Whether nothing was deleted (preview mode).
+    pub dry_run: bool,
+    /// Snapshot run ids retained.
+    pub kept: Vec<String>,
+    /// Snapshot run ids removed (or proposed for removal).
+    pub removed: Vec<String>,
+    /// Objects deleted (or proposed for deletion).
+    pub objects_deleted: usize,
+    /// Candidate objects spared because a kept snapshot references them.
+    pub protected_references: usize,
+}
+
+/// Chooses which snapshots to keep.
+///
+/// Keeps the newest `keep_last` snapshots plus, for each of the newest
+/// `keep_daily` distinct days, that day's newest snapshot. The newest
+/// snapshot overall is always kept. Dates come from the `YYYYMMDD`
+/// prefix of run ids; snapshots without a parseable date are only kept
+/// via `keep_last`.
+pub fn select_snapshots_to_keep(
+    snapshots: &[String],
+    keep_last: usize,
+    keep_daily: usize,
+) -> std::collections::HashSet<String> {
+    let mut keep: HashSet<String> = HashSet::new();
+    if snapshots.is_empty() {
+        return keep;
+    }
+    let tail = snapshots.len().saturating_sub(keep_last);
+    for id in &snapshots[tail.min(snapshots.len())..] {
+        keep.insert(id.clone());
+    }
+    if let Some(last) = snapshots.last() {
+        keep.insert(last.clone());
+    }
+    if keep_daily > 0 {
+        let mut days_seen: HashSet<String> = HashSet::new();
+        let mut days_kept = 0usize;
+        for id in snapshots.iter().rev() {
+            let day = &id[..8.min(id.len())];
+            if days_seen.insert(day.to_string()) {
+                days_kept += 1;
+                if days_kept <= keep_daily {
+                    keep.insert(id.clone());
+                }
+            }
+        }
+    }
+    keep
+}
+
+/// Prunes snapshot objects no longer retained by the plan's retention
+/// policy. Snapshot mode only. Without `yes` this is a dry run: it
+/// reports what would be deleted and changes nothing.
+///
+/// Safety rules: refuses to run while a run is in progress, always keeps
+/// the newest snapshot, and never deletes an object that any kept
+/// snapshot's manifest references (snapshot reuse on object stores
+/// points back into older snapshot prefixes).
+pub fn prune_plan(
+    cfg: &Config,
+    plan: &Plan,
+    keep_last: Option<usize>,
+    keep_daily: Option<usize>,
+    yes: bool,
+) -> Result<PruneReport> {
+    if !plan.mode.is_snapshot() {
+        anyhow::bail!(
+            "prune applies to snapshot plans only (plan '{}' is {})",
+            plan.name,
+            plan.mode.as_str()
+        );
+    }
+    if keep_last.is_none() && keep_daily.is_none() {
+        anyhow::bail!("specify a retention policy: --keep-last N and/or --keep-daily D");
+    }
+    let dest = cfg.destination(&plan.destination).context("unknown destination")?;
+    let dry_run = !yes;
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(PlanLock::try_acquire(&lock_path(dest, &plan.name))?)
+    };
+    let store = open_store(dest)?;
+    let mut state = load_state(store.as_ref())?;
+    let ps = state.plans.get(&plan.name).cloned().unwrap_or_default();
+    if ps.in_progress_run.is_some() {
+        anyhow::bail!(
+            "plan '{}' has an interrupted run ({}); resume or finish it before pruning",
+            plan.name,
+            ps.in_progress_run.clone().unwrap()
+        );
+    }
+    let mut snapshots = ps.snapshots.clone();
+    if snapshots.is_empty() {
+        if let Some(last) = &ps.last_run {
+            snapshots.push(last.clone());
+        }
+    }
+    if snapshots.is_empty() {
+        return Ok(PruneReport {
+            plan: plan.name.clone(),
+            dry_run,
+            kept: vec![],
+            removed: vec![],
+            objects_deleted: 0,
+            protected_references: 0,
+        });
+    }
+    let keep_set = select_snapshots_to_keep(&snapshots, keep_last.unwrap_or(0), keep_daily.unwrap_or(0));
+    let kept: Vec<String> = snapshots.iter().filter(|s| keep_set.contains(*s)).cloned().collect();
+    let removed: Vec<String> = snapshots.iter().filter(|s| !keep_set.contains(*s)).cloned().collect();
+
+    // Objects referenced by kept snapshots must survive, even when they
+    // physically live under a removed snapshot's prefix (S3 reuse).
+    let passphrase = plan.passphrase()?;
+    let mut referenced: HashSet<String> = HashSet::new();
+    for id in &kept {
+        let records = load_manifest(store.as_ref(), id, plan.mode, plan.encrypt, passphrase.as_deref())?
+            .with_context(|| format!("kept snapshot {id} has no readable manifest; refusing to prune"))?;
+        for rec in &records {
+            if rec.status == Status::Error {
+                continue;
+            }
+            if let Some(k) = &rec.ref_key {
+                referenced.insert(k.clone());
+            } else if rec.status == Status::Deleted {
+                referenced.insert(object_key("Deleted", &rec.name, plan.encrypt));
+            } else {
+                referenced.insert(object_key(id, &rec.name, plan.encrypt));
+            }
+        }
+        referenced.insert(manifest_key(id, plan.mode, plan.encrypt));
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    for id in &removed {
+        candidates.extend(store.list(id)?);
+    }
+    candidates.sort();
+    candidates.dedup();
+    let to_delete: Vec<String> = candidates
+        .iter()
+        .filter(|k| !referenced.contains(*k))
+        .cloned()
+        .collect();
+    let protected = candidates.len() - to_delete.len();
+
+    if !dry_run && !removed.is_empty() {
+        for key in &to_delete {
+            store.delete(key)?;
+        }
+        if let Destination::Folder { path, .. } = dest {
+            for id in &removed {
+                cleanup_empty_dirs(&path.join(id));
+            }
+        }
+        let ps_mut = state.plan_mut(&plan.name);
+        ps_mut.snapshots = kept.clone();
+        if let Some(last) = &ps.last_run {
+            if !kept.contains(last) {
+                ps_mut.last_run = kept.last().cloned();
+            }
+        }
+        save_state(store.as_ref(), &state)?;
+    }
+
+    Ok(PruneReport {
+        plan: plan.name.clone(),
+        dry_run,
+        kept,
+        removed,
+        objects_deleted: to_delete.len(),
+        protected_references: protected,
+    })
+}
+
+/// Removes now-empty directories bottom-up (folder destinations).
+fn cleanup_empty_dirs(root: &Path) {
+    if !root.exists() {
+        return;
+    }
+    for entry in walkdir::WalkDir::new(root).contents_first(true).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_dir() {
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(root);
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::select_snapshots_to_keep;
+
+    #[test]
+    fn keeps_last_n_and_daily() {
+        let snaps: Vec<String> = [
+            "20260101T100000-1-0",
+            "20260101T200000-1-0",
+            "20260102T100000-1-0",
+            "20260103T100000-1-0",
+            "20260103T180000-1-0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // keep-last 2 -> last two; keep-daily 2 -> newest per day for the
+        // 2 most recent days (01-03 and 01-02).
+        let keep = select_snapshots_to_keep(&snaps, 2, 2);
+        assert!(keep.contains("20260103T180000-1-0"));
+        assert!(keep.contains("20260103T100000-1-0"));
+        assert!(keep.contains("20260102T100000-1-0"));
+        assert!(!keep.contains("20260101T100000-1-0"));
+        assert!(!keep.contains("20260101T200000-1-0"));
+    }
+
+    #[test]
+    fn always_keeps_newest() {
+        let snaps = vec!["20260101T100000-1-0".to_string(), "20260102T100000-1-0".to_string()];
+        let keep = select_snapshots_to_keep(&snaps, 0, 0);
+        assert_eq!(keep.len(), 1);
+        assert!(keep.contains("20260102T100000-1-0"));
+    }
 }
