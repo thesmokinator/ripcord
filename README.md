@@ -108,7 +108,7 @@ Files are processed **one at a time**, never all staged first (Photos is the exc
 2. The source is enumerated; iCloud items are materialized (downloaded) just before use, with the current file and downloaded bytes shown in the progress line.
 3. The file is hashed (SHA-256) and compared with the previous manifest: unchanged files are skipped or referenced, never re-uploaded.
 4. Changed/new files are stored — age-encrypted and/or uploaded — with live per-file progress. Large encrypted files are encrypted as a stream directly into multipart parts (no full-size staging copy on disk); smaller encrypted files use a temporary staging file that is always deleted afterwards.
-5. Outcomes are appended to the run manifest every 50 items (crash-safe for `--resume`); state is saved at the end.
+5. Outcomes are appended to the run manifest in chunks (every 500 items or 5 minutes; intermediate flush failures are warnings and retried, only the final flush is fatal), keeping `--resume` crash-safe without rewriting the whole manifest; state is saved at the end.
 
 Progress goes to stderr: a width-aware spinner with counters on a terminal (including live pre-check counts and per-file download/encryption/upload progress with rate and ETA when the file size is known), periodic status lines otherwise. Item errors are reported immediately (persistent line above the spinner) *and* in the final report.
 
@@ -169,6 +169,10 @@ ripcord helper-app --out ~/Applications
 
 **Staging note:** the exporter writes every original to a temporary directory under `$TMPDIR` first, together with its manifest; ripcord then uploads one asset at a time and deletes each staged file right after it is stored. Temporary disk use therefore starts at roughly the size of the whole export and shrinks during the upload. If a run is interrupted, staged files that were not yet uploaded remain in `$TMPDIR` until the next run or a manual cleanup.
 
+## Logging
+
+Operational events are written as JSONL to `~/Library/Logs/ripcord/ripcord.log` on macOS (override with `[settings] log_dir` or `RIPCORD_LOG_DIR`), rotating at 10 MiB keeping two backups. It records run start/end, per-item failures, manifest flush warnings, and fatal errors — never credentials. Set `RIPCORD_S3_DEBUG=1` for per-attempt S3 detail (method, key, attempt, duration, outcome), the first place to look when an upload fails intermittently.
+
 ## Scheduling
 
 ripcord has no built-in daemon: invoke it from `launchd` or cron with the credential/passphrase environment variables set in the job's environment, e.g. `ripcord run --all`. A plan lock prevents overlapping runs of the same plan.
@@ -176,7 +180,7 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 ## S3 notes
 
 - Above 64 MiB (override: `RIPCORD_S3_MULTIPART_THRESHOLD_MB`) uploads use multipart upload: 16 MiB minimum parts, growing so a file never exceeds ~9 000 parts (50 GiB ≈ 3 200 × 16 MiB; 300 GB ≈ 34 MiB parts). Parts are uploaded by a small worker pool in parallel (`RIPCORD_S3_UPLOAD_WORKERS`, default 4; bounded queue keeps memory limited even for huge files), each retried independently; failed uploads are aborted best-effort. Plain multipart uploads persist their progress locally (`~/.cache/ripcord/multipart/`) and resume instead of restarting when the same unchanged file is retried; encrypted streaming uploads always start a fresh age stream (see Limitations). Encrypted large files stream straight into multipart parts, so neither a full-size staging copy nor a second read pass is needed.
-- Transient failures (network errors, HTTP 408/429/5xx) are retried with exponential backoff and jitter (5 attempts) for every operation.
+- Transient failures (network errors, HTTP 408/429/5xx including B2's 503 SlowDown) are retried with exponential backoff and jitter (8 attempts, up to 60 s between tries, honouring `Retry-After`) for every operation.
 - If a run is killed mid-multipart, the incomplete upload is left in the bucket until you abort it with the provider tools or a lifecycle rule.
 
 ## Limitations (v0.1)

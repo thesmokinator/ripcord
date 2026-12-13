@@ -124,6 +124,7 @@ enum Command {
 fn load_cfg(cli: &Cli) -> Result<(config::Config, PathBuf)> {
     let path = cli.config.clone().unwrap_or_else(config::Config::default_path);
     let cfg = config::Config::load(&path)?;
+    ripcord::log::init(cfg.log_dir());
     Ok((cfg, path))
 }
 
@@ -131,6 +132,10 @@ fn main() -> std::process::ExitCode {
     match real_main() {
         Ok(code) => code,
         Err(e) => {
+            ripcord::log::error(
+                "fatal",
+                serde_json::json!({"error": format!("{e:#}")}),
+            );
             eprintln!("ripcord: error: {e:#}");
             std::process::ExitCode::from(1)
         }
@@ -139,6 +144,7 @@ fn main() -> std::process::ExitCode {
 
 fn real_main() -> Result<std::process::ExitCode> {
     let cli = Cli::parse();
+    ripcord::log::init(None);
 
     match &cli.command {
         Command::Init { path, force } => {

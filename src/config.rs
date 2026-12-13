@@ -198,6 +198,10 @@ pub struct Settings {
     /// successful upload (default: keep local copies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evict_after_copy: Option<bool>,
+    /// Directory for the operational log file (`ripcord.log`).
+    /// Overrides the platform default; `RIPCORD_LOG_DIR` wins over both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_dir: Option<PathBuf>,
 }
 
 /// The full ripcord configuration.
@@ -328,6 +332,17 @@ impl Config {
     /// default, then `false` (keep local copies).
     pub fn plan_evict_after_copy(&self, plan: &Plan) -> bool {
         plan.evict_after_copy.or(self.settings.evict_after_copy).unwrap_or(false)
+    }
+
+    /// Resolves the log directory override, if any:
+    /// `RIPCORD_LOG_DIR` environment variable, then `[settings] log_dir`.
+    pub fn log_dir(&self) -> Option<PathBuf> {
+        if let Ok(v) = std::env::var("RIPCORD_LOG_DIR") {
+            if !v.trim().is_empty() {
+                return Some(PathBuf::from(v));
+            }
+        }
+        self.settings.log_dir.clone()
     }
 }
 

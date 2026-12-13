@@ -13,8 +13,10 @@ use std::path::Path;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Maximum attempts for a retriable S3 request.
-pub const MAX_ATTEMPTS: usize = 5;
+/// Maximum attempts for a retriable S3 request. Deliberately generous:
+/// provider throttling (HTTP 503 SlowDown) often clears only after
+/// tens of seconds, and a backup run should ride it out.
+pub const MAX_ATTEMPTS: usize = 8;
 
 /// Default size above which uploads switch to multipart (64 MiB).
 /// Override with `RIPCORD_S3_MULTIPART_THRESHOLD_MB` (mebibytes).
@@ -25,31 +27,49 @@ const MAX_PARTS: u64 = 9000;
 /// A failed S3 attempt, classified for retry decisions.
 #[derive(Debug)]
 pub(crate) enum Fail {
-    /// Transient failure (network error, HTTP 408/429/5xx): retry.
-    Retriable(String),
+    /// Transient failure (network error, HTTP 408/429/5xx): retry,
+    /// honouring the server-provided `Retry-After` delay when present.
+    Retriable(String, Option<std::time::Duration>),
     /// Permanent failure (other HTTP 4xx, local I/O): do not retry.
     Fatal(String),
+}
+
+/// Parses a `Retry-After` header value: delta-seconds or HTTP-date.
+fn parse_retry_after(value: &str) -> Option<std::time::Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(secs));
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let delta = when.signed_duration_since(chrono::Utc::now());
+    if delta.num_seconds() > 0 {
+        Some(std::time::Duration::from_secs(delta.num_seconds() as u64))
+    } else {
+        Some(std::time::Duration::ZERO)
+    }
 }
 
 /// Maps a ureq error to a classified failure for `ctx` (e.g. "PUT key").
 fn classify(err: ureq::Error, ctx: &str) -> Fail {
     match err {
         ureq::Error::Status(code, resp) => {
+            let retry_after = resp.header("Retry-After").and_then(parse_retry_after);
             let snippet = resp.into_string().unwrap_or_default();
             let snippet: String = snippet.chars().take(400).collect();
             let msg = format!("S3 {ctx} failed: HTTP {code}: {snippet}");
             if code == 408 || code == 429 || code >= 500 {
-                Fail::Retriable(msg)
+                Fail::Retriable(msg, retry_after)
             } else {
                 Fail::Fatal(msg)
             }
         }
-        e => Fail::Retriable(format!("S3 {ctx} failed: {e}")),
+        e => Fail::Retriable(format!("S3 {ctx} failed: {e}"), None),
     }
 }
 
 /// Runs `op` with retry-on-retriable semantics: production defaults
-/// (5 attempts, 500 ms exponential backoff capped at 8 s, plus jitter).
+/// (8 attempts, 500 ms exponential backoff capped at 60 s plus jitter;
+/// a server `Retry-After` delay, capped at 180 s, takes precedence).
 fn run_with_retry<T, F>(op: F) -> Result<T>
 where
     F: FnMut() -> std::result::Result<T, Fail>,
@@ -71,12 +91,16 @@ where
         match op() {
             Ok(v) => return Ok(v),
             Err(Fail::Fatal(m)) => anyhow::bail!("{m}"),
-            Err(Fail::Retriable(m)) => {
+            Err(Fail::Retriable(m, retry_after)) => {
                 if attempt >= max_attempts {
                     anyhow::bail!("{m} (after {attempt} attempts)");
                 }
                 let exp = base.checked_mul(1u32 << (attempt - 1).min(16)).unwrap_or(base);
-                let capped = exp.min(std::time::Duration::from_secs(8));
+                let backoff = match retry_after {
+                    Some(d) => d.min(std::time::Duration::from_secs(180)),
+                    None => exp.min(std::time::Duration::from_secs(60)),
+                };
+                let capped = backoff;
                 let jitter_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| (d.subsec_nanos() % 250) as u64)
@@ -687,8 +711,42 @@ impl S3Client {
         body_file: Option<&Path>,
         body_bytes: Option<&[u8]>,
     ) -> Result<ureq::Response> {
+        let log_key = if query.is_empty() {
+            key.to_string()
+        } else {
+            format!(
+                "{}?{}",
+                key,
+                query
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&")
+            )
+        };
+        let mut attempt = 0usize;
         run_with_retry(|| {
-            self.request_once(method, key, query, extra_headers, payload_hash, body_file, body_bytes)
+            attempt += 1;
+            let started = std::time::Instant::now();
+            let result = self.request_once(
+                method, key, query, extra_headers, payload_hash, body_file, body_bytes,
+            );
+            let ms = started.elapsed().as_millis() as u64;
+            match &result {
+                Ok(_) => crate::log::debug(
+                    "s3_attempt",
+                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "outcome": "ok"}),
+                ),
+                Err(Fail::Retriable(m, _)) => crate::log::debug(
+                    "s3_attempt",
+                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "outcome": "retryable", "error": m.chars().take(300).collect::<String>()}),
+                ),
+                Err(Fail::Fatal(m)) => crate::log::warn(
+                    "s3_attempt_failed",
+                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "error": m.chars().take(300).collect::<String>()}),
+                ),
+            }
+            result
         })
     }
 
@@ -992,7 +1050,10 @@ impl S3Client {
     }
 
     fn request_list(&self, query: &[(String, String)]) -> Result<ureq::Response> {
+        let mut attempt = 0usize;
         run_with_retry(|| {
+            attempt += 1;
+            let started = std::time::Instant::now();
             let now = chrono::Utc::now();
             let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
             let date_stamp = now.format("%Y%m%d").to_string();
@@ -1023,7 +1084,17 @@ impl S3Client {
             if let Some(token) = &self.session_token {
                 req = req.set("x-amz-security-token", token);
             }
-            req.call().map_err(|e| classify(e, "list buckets"))
+            let result = req.call().map_err(|e| classify(e, "list buckets"));
+            let outcome = match &result {
+                Ok(_) => "ok",
+                Err(Fail::Retriable(_, _)) => "retryable",
+                Err(Fail::Fatal(_)) => "fatal",
+            };
+            crate::log::debug(
+                "s3_attempt",
+                serde_json::json!({"method": "GET", "key": "(list)", "attempt": attempt, "ms": started.elapsed().as_millis() as u64, "outcome": outcome}),
+            );
+            result
         })
     }
 }
@@ -1123,6 +1194,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_retry_after_values() {
+        assert_eq!(parse_retry_after("30"), Some(std::time::Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(" 5 "), Some(std::time::Duration::from_secs(5)));
+        // HTTP-date in the past clamps to zero; garbage -> None.
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("soon"), None);
+    }
+
+    #[test]
     fn retry_recovers_from_transient_failures() {
         use std::cell::Cell;
         let calls = Cell::new(0);
@@ -1131,7 +1214,7 @@ mod tests {
                 let n = calls.get() + 1;
                 calls.set(n);
                 if n < 3 {
-                    Err(Fail::Retriable("transient".to_string()))
+                    Err(Fail::Retriable("transient".to_string(), None))
                 } else {
                     Ok(n)
                 }
@@ -1162,7 +1245,7 @@ mod tests {
     #[test]
     fn retry_exhausts_attempts() {
         let result = run_with_retry_cfg(
-            || Err::<(), Fail>(Fail::Retriable("always down".to_string())),
+            || Err::<(), Fail>(Fail::Retriable("always down".to_string(), None)),
             3,
             std::time::Duration::from_millis(1),
         );
@@ -1216,10 +1299,25 @@ mod tests {
 
     #[test]
     fn abort_returns_worker_error() {
-        let mut session = dummy_session(Some("S3 PUT k failed: HTTP 500 boom".to_string()));
+        // Resume state present -> abort() skips the server DELETE, so
+        // the test needs no network; the returned cause is the point.
+        let with_resume = |mut session: MultipartUpload| {
+            session.resume_state = Some(std::sync::Arc::new(std::sync::Mutex::new(
+                ResumeState {
+                    key: "k".to_string(),
+                    upload_id: "u".to_string(),
+                    part_size: 16,
+                    fingerprint: "f".to_string(),
+                    created_unix: 0,
+                    parts: Vec::new(),
+                },
+            )));
+            session
+        };
+        let mut session = with_resume(dummy_session(Some("S3 PUT k failed: HTTP 500 boom".to_string())));
         let cause = session.abort();
         assert_eq!(cause.as_deref(), Some("S3 PUT k failed: HTTP 500 boom"));
-        let mut clean = dummy_session(None);
+        let mut clean = with_resume(dummy_session(None));
         assert_eq!(clean.abort(), None);
     }
 

@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{glob_match, Config, Destination, Mode, Plan};
 use crate::dest::{FolderStore, PlanLock, S3Store, Store};
@@ -76,13 +76,68 @@ pub fn new_run_id() -> String {
 /// Destination-relative key of the state file.
 pub const STATE_KEY: &str = ".ripcord/state.json";
 
-/// Destination-relative manifest key for a run.
+/// Destination-relative manifest key for a run (legacy single-file
+/// layout; new runs write chunked manifests, see `manifest_chunk_key`).
 pub fn manifest_key(run_id: &str, mode: Mode, encrypt: bool) -> String {
     let ext = if encrypt { "jsonl.age" } else { "jsonl" };
     if mode.is_snapshot() {
         format!("{run_id}/manifest.{ext}")
     } else {
         format!(".ripcord/runs/{run_id}.manifest.{ext}")
+    }
+}
+
+/// Manifest stem shared by legacy and chunked keys:
+/// `{stem}.jsonl[.age]` (legacy) or `{stem}.part-NNNN.jsonl[.age]`.
+fn manifest_stem(run_id: &str, mode: Mode) -> String {
+    if mode.is_snapshot() {
+        format!("{run_id}/manifest")
+    } else {
+        format!(".ripcord/runs/{run_id}.manifest")
+    }
+}
+
+/// Destination-relative key of manifest chunk `seq` for a run.
+fn manifest_chunk_key(run_id: &str, mode: Mode, encrypt: bool, seq: usize) -> String {
+    let ext = if encrypt { "jsonl.age" } else { "jsonl" };
+    format!("{}.part-{seq:04}.{ext}", manifest_stem(run_id, mode))
+}
+
+/// Lists existing chunk keys for a run, sorted (part-0000 first).
+fn manifest_chunk_keys(
+    store: &dyn Store,
+    run_id: &str,
+    mode: Mode,
+) -> Result<Vec<String>> {
+    let stem = manifest_stem(run_id, mode);
+    let parent = stem.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let mut keys: Vec<String> = store
+        .list(parent)?
+        .into_iter()
+        .filter(|k| k.starts_with(&stem) && k.contains(".part-"))
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// Writes one manifest chunk (encrypted alone when the plan is).
+fn write_manifest_chunk(
+    store: &dyn Store,
+    run_id: &str,
+    mode: Mode,
+    encrypt: bool,
+    passphrase: Option<&str>,
+    seq: usize,
+    records: &[Record],
+) -> Result<()> {
+    let key = manifest_chunk_key(run_id, mode, encrypt, seq);
+    let bytes = records_to_bytes(records)?;
+    if encrypt {
+        let pass = passphrase.context("encrypted manifest requires the plan passphrase")?;
+        let enc = crate::encrypt::encrypt_bytes(pass, &bytes)?;
+        store.put_bytes(&key, &enc)
+    } else {
+        store.put_bytes(&key, &bytes)
     }
 }
 
@@ -189,17 +244,42 @@ pub fn load_manifest(
     encrypt: bool,
     passphrase: Option<&str>,
 ) -> Result<Option<Vec<Record>>> {
+    // Legacy single-file layout first (backups written before chunking).
     let key = manifest_key(run_id, mode, encrypt);
-    let Some(bytes) = store.get_bytes(&key)? else {
+    if let Some(bytes) = store.get_bytes(&key)? {
+        return decode_manifest(&bytes, encrypt, passphrase, &key);
+    }
+    // Chunked layout: concatenate part-0000.. in order.
+    let chunks = manifest_chunk_keys(store, run_id, mode)?;
+    if chunks.is_empty() {
         return Ok(None);
-    };
+    }
+    let mut out = Vec::new();
+    for chunk in &chunks {
+        let Some(bytes) = store.get_bytes(chunk)? else {
+            continue;
+        };
+        if let Some(records) = decode_manifest(&bytes, encrypt, passphrase, chunk)? {
+            out.extend(records);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Decodes one manifest object/chunk (decrypting when needed).
+fn decode_manifest(
+    bytes: &[u8],
+    encrypt: bool,
+    passphrase: Option<&str>,
+    key: &str,
+) -> Result<Option<Vec<Record>>> {
     if encrypt {
         let pass = passphrase.context("encrypted manifest requires the plan passphrase")?;
-        let plain = crate::encrypt::decrypt_bytes(pass, &bytes)
+        let plain = crate::encrypt::decrypt_bytes(pass, bytes)
             .with_context(|| format!("cannot decrypt manifest {key}"))?;
         Ok(Some(records_from_bytes(&plain)?))
     } else {
-        Ok(Some(records_from_bytes(&bytes)?))
+        Ok(Some(records_from_bytes(bytes)?))
     }
 }
 
@@ -375,6 +455,7 @@ pub fn run_plan(
     resume: bool,
     quiet: bool,
 ) -> Result<RunReport> {
+    let run_started = Instant::now();
     let dest = cfg
         .destination(&plan.destination)
         .with_context(|| format!("unknown destination '{}'", plan.destination))?;
@@ -401,6 +482,10 @@ pub fn run_plan(
         new_run_id()
     };
     let root = run_root(plan.mode, &run_id);
+    crate::log::info(
+        "run_start",
+        serde_json::json!({"plan": plan.name, "run_id": run_id, "mode": plan.mode.as_str(), "destination": plan.destination, "encrypt": plan.encrypt, "dry_run": dry_run, "resumed": resumed}),
+    );
 
     // Seed from a previous manifest: previous completed run (skip/reuse
     // baseline) and, when resuming, the interrupted run's records.
@@ -483,21 +568,48 @@ pub fn run_plan(
         resumed,
     };
     let mut seen_rels: HashSet<String> = done_rels.clone();
-    let mut since_flush = 0usize;
-
-    let flush_manifest = |store: &dyn Store, records: &[Record]| -> Result<()> {
+    // Chunked manifest flushing: records accumulate in memory; every
+    // 500 records or 5 minutes the unwritten tail is persisted as one
+    // append-only chunk (individually encrypted when needed), instead
+    // of rewriting and re-encrypting the whole manifest. Intermediate
+    // failures are non-fatal warnings (the tail stays buffered and is
+    // retried at the next flush); only the final flush is fatal.
+    let mut flushed_count = records.len();
+    let mut chunk_seq = if resumed {
+        manifest_chunk_keys(store.as_ref(), &run_id, plan.mode)?.len()
+    } else {
+        0
+    };
+    let mut last_flush = Instant::now();
+    let flush_chunk = |store: &dyn Store,
+                           records: &[Record],
+                           flushed_count: &mut usize,
+                           chunk_seq: &mut usize,
+                           last_flush: &mut Instant,
+                           force: bool|
+     -> Result<()> {
         if dry_run {
             return Ok(());
         }
-        let key = manifest_key(&run_id, plan.mode, plan.encrypt);
-        let bytes = records_to_bytes(records)?;
-        if plan.encrypt {
-            let pass = passphrase.as_deref().unwrap();
-            let enc = crate::encrypt::encrypt_bytes(pass, &bytes)?;
-            store.put_bytes(&key, &enc)?;
-        } else {
-            store.put_bytes(&key, &bytes)?;
+        let pending = records.len().saturating_sub(*flushed_count);
+        let due = force
+            || pending >= 500
+            || (*flushed_count > 0 && last_flush.elapsed() >= Duration::from_secs(300));
+        if !due || (pending == 0 && *flushed_count > 0) {
+            return Ok(());
         }
+        write_manifest_chunk(
+            store,
+            &run_id,
+            plan.mode,
+            plan.encrypt,
+            passphrase.as_deref(),
+            *chunk_seq,
+            &records[*flushed_count..],
+        )?;
+        *chunk_seq += 1;
+        *flushed_count = records.len();
+        *last_flush = Instant::now();
         Ok(())
     };
 
@@ -507,6 +619,10 @@ pub fn run_plan(
         'items: for item in provider.items() {
             match item {
                 SourceItem::Error { rel, message, label } => {
+                    crate::log::warn(
+                        "item_failed",
+                        serde_json::json!({"plan": plan.name, "stage": "enumerate", "rel": rel, "error": message}),
+                    );
                     progress.error(&rel, false, &message);
                     let name = record_name(plan, passphrase.as_deref(), &rel);
                     records.push(Record::error(&label, &rel, &name, &message));
@@ -572,6 +688,10 @@ pub fn run_plan(
                                     }
                                 }
                                 Err(e) => {
+                                    crate::log::warn(
+                                        "item_failed",
+                                        serde_json::json!({"plan": plan.name, "stage": "materialize", "rel": file.rel, "error": format!("{e:#}")}),
+                                    );
                                     progress.error(&file.rel, false, &format!("{e:#}"));
                                     let name =
                                         record_name(plan, passphrase.as_deref(), &file.rel);
@@ -583,10 +703,22 @@ pub fn run_plan(
                                     ));
                                     report.errors += 1;
                                     report.error_details.push(format!("{}: {e:#}", file.rel));
-                                    since_flush += 1;
-                                    if since_flush >= 50 {
-                                        flush_manifest(store.as_ref(), &records)?;
-                                        since_flush = 0;
+                                    if let Err(e) = flush_chunk(
+                                        store.as_ref(),
+                                        &records,
+                                        &mut flushed_count,
+                                        &mut chunk_seq,
+                                        &mut last_flush,
+                                        false,
+                                    ) {
+                                        progress.info_line(&format!(
+                                            "[{}] warning: manifest flush failed (will retry): {e:#}",
+                                            plan.name
+                                        ));
+                                        crate::log::warn(
+                                            "manifest_flush_failed",
+                                            serde_json::json!({"plan": plan.name, "run_id": run_id, "error": format!("{e:#}")}),
+                                        );
                                     }
                                     continue 'items;
                                 }
@@ -650,6 +782,10 @@ pub fn run_plan(
                             records.push(rec);
                         }
                         Err(e) => {
+                            crate::log::warn(
+                                "item_failed",
+                                serde_json::json!({"plan": plan.name, "stage": "store", "rel": file.rel, "error": format!("{e:#}")}),
+                            );
                             progress.error(&file.rel, file.downloaded, &format!("{e:#}"));
                             let name = record_name(plan, passphrase.as_deref(), &file.rel);
                             records.push(Record::error(
@@ -662,10 +798,22 @@ pub fn run_plan(
                             report.error_details.push(format!("{}: {e:#}", file.rel));
                         }
                     }
-                    since_flush += 1;
-                    if since_flush >= 50 {
-                        flush_manifest(store.as_ref(), &records)?;
-                        since_flush = 0;
+                    if let Err(e) = flush_chunk(
+                        store.as_ref(),
+                        &records,
+                        &mut flushed_count,
+                        &mut chunk_seq,
+                        &mut last_flush,
+                        false,
+                    ) {
+                        progress.info_line(&format!(
+                            "[{}] warning: manifest flush failed (will retry): {e:#}",
+                            plan.name
+                        ));
+                        crate::log::warn(
+                            "manifest_flush_failed",
+                            serde_json::json!({"plan": plan.name, "run_id": run_id, "error": format!("{e:#}")}),
+                        );
                     }
                 }
             }
@@ -708,14 +856,22 @@ pub fn run_plan(
     }
 
     if !dry_run {
-        flush_manifest(store.as_ref(), &records)?;
-        // Encrypted incremental trees get a root-level manifest copy so
-        // the shipped restore.sh finds it without knowing run ids.
+        flush_chunk(
+            store.as_ref(),
+            &records,
+            &mut flushed_count,
+            &mut chunk_seq,
+            &mut last_flush,
+            true,
+        )?;
+        // Encrypted incremental trees get a consolidated root-level
+        // manifest copy so the shipped restore.sh finds it without
+        // knowing run ids (written once at the end, not per flush).
         if plan.encrypt && !plan.mode.is_snapshot() {
-            let key = manifest_key(&run_id, plan.mode, plan.encrypt);
-            if let Some(bytes) = store.get_bytes(&key)? {
-                store.put_bytes("manifest.jsonl.age", &bytes)?;
-            }
+            let bytes = records_to_bytes(&records)?;
+            let enc =
+                crate::encrypt::encrypt_bytes(passphrase.as_deref().unwrap(), &bytes)?;
+            store.put_bytes("manifest.jsonl.age", &enc)?;
         }
         if plan.encrypt {
             let kit_dir = staging_dir()?.join(format!("restorekit-{}", plan.name));
@@ -740,6 +896,10 @@ pub fn run_plan(
         }
         save_state(store.as_ref(), &state)?;
     }
+    crate::log::info(
+        "run_end",
+        serde_json::json!({"plan": report.plan, "run_id": report.run_id, "copied": report.copied, "skipped": report.skipped, "reused": report.reused, "deleted": report.deleted, "errors": report.errors, "bytes_copied": report.bytes_copied, "duration_ms": run_started.elapsed().as_millis() as u64}),
+    );
     progress.finish();
     Ok(report)
 }
@@ -936,6 +1096,10 @@ pub fn restore_plan(
         count += 1;
     }
     let _ = std::fs::remove_dir_all(&stage);
+    crate::log::info(
+        "restore_done",
+        serde_json::json!({"plan": plan.name, "run_id": run_id, "files": count}),
+    );
     Ok(count)
 }
 
@@ -971,6 +1135,10 @@ pub fn verify_plan(
             Err(e) => problems.push(format!("cannot stat {} ({key}): {e:#}", rec.rel)),
         }
     }
+    crate::log::info(
+        "verify_done",
+        serde_json::json!({"plan": plan.name, "run_id": run_id_owned, "problems": problems.len()}),
+    );
     Ok(problems)
 }
 
@@ -1162,6 +1330,9 @@ pub fn prune_plan(
             }
         }
         referenced.insert(manifest_key(id, plan.mode, plan.encrypt));
+        for k in manifest_chunk_keys(store.as_ref(), id, plan.mode)? {
+            referenced.insert(k);
+        }
     }
 
     let mut candidates: Vec<String> = Vec::new();
@@ -1196,6 +1367,10 @@ pub fn prune_plan(
         save_state(store.as_ref(), &state)?;
     }
 
+    crate::log::info(
+        "prune_done",
+        serde_json::json!({"plan": plan.name, "dry_run": dry_run, "kept": kept.len(), "removed": removed.len(), "objects_deleted": to_delete.len(), "protected_references": protected}),
+    );
     Ok(PruneReport {
         plan: plan.name.clone(),
         dry_run,
@@ -1351,5 +1526,48 @@ mod metadata_skip_tests {
             &test_plan(), &store, "", "", None, &existing, None, &file
         )
         .is_none());
+    }
+
+    fn rec(rel: &str) -> Record {
+        Record {
+            source: "Files".to_string(),
+            rel: rel.to_string(),
+            name: rel.to_string(),
+            size: 1,
+            sha256: None,
+            mtime: None,
+            status: Status::Copied,
+            error: None,
+            ref_key: None,
+            downloaded: false,
+        }
+    }
+
+    #[test]
+    fn load_manifest_reads_chunks_in_order_and_legacy() {
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-chunk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FolderStore::new(dir.clone()).unwrap();
+        write_manifest_chunk(&store, "run1", Mode::Snapshot, false, None, 0, &[rec("Files/a")])
+            .unwrap();
+        write_manifest_chunk(&store, "run1", Mode::Snapshot, false, None, 1, &[rec("Files/b")])
+            .unwrap();
+        let loaded = load_manifest(&store, "run1", Mode::Snapshot, false, None)
+            .unwrap()
+            .expect("chunked manifest");
+        let rels: Vec<&str> = loaded.iter().map(|r| r.rel.as_str()).collect();
+        assert_eq!(rels, ["Files/a", "Files/b"]);
+
+        // Legacy single-file layout still loads.
+        let legacy = records_to_bytes(&[rec("Files/c")]).unwrap();
+        store
+            .put_bytes(&manifest_key("run2", Mode::Snapshot, false), &legacy)
+            .unwrap();
+        let loaded = load_manifest(&store, "run2", Mode::Snapshot, false, None)
+            .unwrap()
+            .expect("legacy manifest");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].rel, "Files/c");
     }
 }
