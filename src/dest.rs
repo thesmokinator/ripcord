@@ -490,3 +490,47 @@ impl PlanLock {
         Ok(PlanLock { _file: file })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-dest-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn safe_join_rejects_escapes() {
+        let root = Path::new("/tmp/ripcord-root");
+        assert_eq!(safe_join(root, "a/b.txt").unwrap(), root.join("a/b.txt"));
+        assert!(safe_join(root, "../evil").is_err());
+        assert!(safe_join(root, "a/../../evil").is_err());
+        assert!(ensure_safe_rel("/absolute/path").is_err());
+        assert!(ensure_safe_rel("a/b").is_ok());
+    }
+
+    #[test]
+    fn folder_head_many_returns_existing_subset_and_counts() {
+        let root = tempdir("headmany");
+        let store = FolderStore::new(root.clone()).unwrap();
+        store.put_bytes("a.txt", b"a").unwrap();
+        store.put_bytes("sub/b.txt", b"b").unwrap();
+        let keys = vec![
+            "a.txt".to_string(),
+            "missing.txt".to_string(),
+            "sub/b.txt".to_string(),
+        ];
+        let counter = AtomicUsize::new(0);
+        let found = store.head_many(&keys, 4, Some(&counter));
+        let expected: HashSet<String> =
+            ["a.txt".to_string(), "sub/b.txt".to_string()].into_iter().collect();
+        assert_eq!(found, expected);
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+}
