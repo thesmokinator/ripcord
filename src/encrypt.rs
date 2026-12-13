@@ -159,7 +159,7 @@ This backup was made by ripcord with encryption enabled. File contents
 - `data/<hex>` files are [age](https://age-encryption.org) ciphertexts
   (scrypt passphrase recipient). `<hex>` is an HMAC of the original
   relative path — it reveals nothing about the original name.
-- `manifest.jsonl.age` is the age-encrypted manifest. Each line is JSON:
+- `manifest.part-*.jsonl.age` files are the age-encrypted manifest chunks (older backups: a single `manifest.jsonl.age`). Each line is JSON:
   `{"source": "Photos", "rel": "Photos/2024/IMG_0001.HEIC", "name": "<hex>", ...}`.
   Lines with `"status": "reused"` point at an object from an earlier run
   (see `"ref"`); `"status": "error"` entries were not copied.
@@ -215,14 +215,23 @@ os.makedirs(out, exist_ok=True)
 
 data_dir = os.path.join(root, "data")
 manifests = []
-if os.path.isfile(os.path.join(root, "manifest.jsonl.age")):
-    manifests.append(os.path.join(root, "manifest.jsonl.age"))
+
+def manifest_files(directory):
+    found = []
+    for name in sorted(os.listdir(directory)):
+        if name == "manifest.jsonl.age" or (
+            name.startswith("manifest.part-") and name.endswith(".jsonl.age")
+        ):
+            found.append(os.path.join(directory, name))
+    return found
+
+manifests += manifest_files(root)
 # Snapshot layout: snapshots live in sibling dated folders; each has its
-# own manifest and data/, and reuses objects via "ref" relative keys.
+# own manifest chunks and data/, and reuses objects via "ref" relative keys.
 for name in sorted(os.listdir(root)):
-    candidate = os.path.join(root, name, "manifest.jsonl.age")
-    if os.path.isfile(candidate):
-        manifests.append(candidate)
+    subdir = os.path.join(root, name)
+    if os.path.isdir(subdir):
+        manifests += manifest_files(subdir)
 
 def decrypt_age(src, dst):
     subprocess.run(["age", "-d", "-o", dst, src], check=True)

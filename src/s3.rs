@@ -67,6 +67,42 @@ fn classify(err: ureq::Error, ctx: &str) -> Fail {
     }
 }
 
+/// Classifies a classified-failure message into a short cause kind for
+/// log analysis (`http_503`, `broken_pipe`, `timeout`, …). The cause
+/// sits at the *end* of ureq's messages (after the URL), which is why
+/// log snippets keep the tail, not the head.
+fn error_kind(msg: &str) -> String {
+    if let Some(pos) = msg.find("HTTP ") {
+        let digits: String = msg[pos + 5..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 3 {
+            return format!("http_{digits}");
+        }
+    }
+    let low = msg.to_ascii_lowercase();
+    if low.contains("broken pipe") {
+        "broken_pipe".to_string()
+    } else if low.contains("connection reset") {
+        "connection_reset".to_string()
+    } else if low.contains("connection refused") {
+        "connection_refused".to_string()
+    } else if low.contains("timed out") || low.contains("timeout") {
+        "timeout".to_string()
+    } else if low.contains("failed to lookup") || low.contains("dns") {
+        "dns".to_string()
+    } else if low.contains("network error") {
+        "network".to_string()
+    } else if low.contains("tls") || low.contains("ssl") || low.contains("certificate") {
+        "tls".to_string()
+    } else {
+        "other".to_string()
+    }
+}
+
+/// Last `n` chars of `s` (error causes live at the end of messages).
+fn tail_chars(s: &str, n: usize) -> String {
+    s.chars().rev().take(n).collect::<String>().chars().rev().collect()
+}
+
 /// Runs `op` with retry-on-retriable semantics: production defaults
 /// (8 attempts, 500 ms exponential backoff capped at 60 s plus jitter;
 /// a server `Retry-After` delay, capped at 180 s, takes precedence).
@@ -724,6 +760,9 @@ impl S3Client {
                     .join("&")
             )
         };
+        let body_bytes_len: Option<u64> = body_bytes
+            .map(|b| b.len() as u64)
+            .or_else(|| body_file.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()));
         let mut attempt = 0usize;
         run_with_retry(|| {
             attempt += 1;
@@ -735,15 +774,15 @@ impl S3Client {
             match &result {
                 Ok(_) => crate::log::debug(
                     "s3_attempt",
-                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "outcome": "ok"}),
+                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "bytes": body_bytes_len, "outcome": "ok"}),
                 ),
                 Err(Fail::Retriable(m, _)) => crate::log::debug(
                     "s3_attempt",
-                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "outcome": "retryable", "error": m.chars().take(300).collect::<String>()}),
+                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "bytes": body_bytes_len, "outcome": "retryable", "error_kind": error_kind(m), "error": tail_chars(m, 240)}),
                 ),
                 Err(Fail::Fatal(m)) => crate::log::warn(
                     "s3_attempt_failed",
-                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "error": m.chars().take(300).collect::<String>()}),
+                    serde_json::json!({"method": method, "key": log_key, "attempt": attempt, "ms": ms, "bytes": body_bytes_len, "error_kind": error_kind(m), "error": tail_chars(m, 300)}),
                 ),
             }
             result
@@ -1085,15 +1124,21 @@ impl S3Client {
                 req = req.set("x-amz-security-token", token);
             }
             let result = req.call().map_err(|e| classify(e, "list buckets"));
-            let outcome = match &result {
-                Ok(_) => "ok",
-                Err(Fail::Retriable(_, _)) => "retryable",
-                Err(Fail::Fatal(_)) => "fatal",
-            };
-            crate::log::debug(
-                "s3_attempt",
-                serde_json::json!({"method": "GET", "key": "(list)", "attempt": attempt, "ms": started.elapsed().as_millis() as u64, "outcome": outcome}),
-            );
+            let ms = started.elapsed().as_millis() as u64;
+            match &result {
+                Ok(_) => crate::log::debug(
+                    "s3_attempt",
+                    serde_json::json!({"method": "GET", "key": "(list)", "attempt": attempt, "ms": ms, "outcome": "ok"}),
+                ),
+                Err(Fail::Retriable(m, _)) => crate::log::debug(
+                    "s3_attempt",
+                    serde_json::json!({"method": "GET", "key": "(list)", "attempt": attempt, "ms": ms, "outcome": "retryable", "error_kind": error_kind(m), "error": tail_chars(m, 240)}),
+                ),
+                Err(Fail::Fatal(m)) => crate::log::warn(
+                    "s3_attempt_failed",
+                    serde_json::json!({"method": "GET", "key": "(list)", "attempt": attempt, "ms": ms, "error_kind": error_kind(m), "error": tail_chars(m, 300)}),
+                ),
+            }
             result
         })
     }
@@ -1191,6 +1236,25 @@ mod tests {
         let (part, count) = multipart_plan(20 * mib, 0).unwrap();
         assert_eq!(part, 16 * mib);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn error_kind_classifies_causes() {
+        assert_eq!(error_kind("S3 PUT k failed: HTTP 503: SlowDown"), "http_503");
+        assert_eq!(error_kind("S3 PUT k failed: HTTP 500: boom"), "http_500");
+        assert_eq!(
+            error_kind("S3 PUT https://x/y?partNumber=9 failed: Network Error: Broken pipe (os error 32)"),
+            "broken_pipe"
+        );
+        assert_eq!(error_kind("... Connection reset by peer (os error 104)"), "connection_reset");
+        assert_eq!(error_kind("... read timed out"), "timeout");
+        assert_eq!(error_kind("... Timeout"), "timeout");
+        assert_eq!(error_kind("... Connection refused (os error 61)"), "connection_refused");
+        assert_eq!(error_kind("... failed to lookup address"), "dns");
+        assert_eq!(error_kind("something else"), "other");
+        // Tail keeps the cause that head-truncation would lose.
+        let long = format!("{}: Network Error: Broken pipe (os error 32)", "x".repeat(500));
+        assert!(tail_chars(&long, 40).contains("Broken pipe"));
     }
 
     #[test]
