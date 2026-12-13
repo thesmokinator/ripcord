@@ -51,6 +51,40 @@ pub fn encrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Encrypts `src` as an age stream into `writer`, reporting cumulative
+/// plaintext bytes read through `on_progress`. Used for large files so
+/// encryption flows straight into multipart parts without a full-size
+/// staging file on disk. Returns plaintext bytes processed.
+pub fn encrypt_streaming<W: Write>(
+    passphrase: &str,
+    src: &Path,
+    writer: &mut W,
+    mut on_progress: Option<&mut dyn FnMut(u64)>,
+) -> Result<u64> {
+    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
+    let encryptor = age::Encryptor::with_user_passphrase(secret);
+    let mut input = std::fs::File::open(src)
+        .with_context(|| format!("cannot open {} for encryption", src.display()))?;
+    let mut wrapped = encryptor
+        .wrap_output(&mut *writer)
+        .context("age encryption setup failed")?;
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf).context("reading file for encryption")?;
+        if n == 0 {
+            break;
+        }
+        wrapped.write_all(&buf[..n]).context("age encryption failed")?;
+        total += n as u64;
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(total);
+        }
+    }
+    wrapped.finish().context("age encryption finalization failed")?;
+    Ok(total)
+}
+
 /// Decrypts an age file at `src` to `dst` using the passphrase.
 pub fn decrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
     let mut input = std::fs::File::open(src)
@@ -260,6 +294,32 @@ mod tests {
         encrypt_file("correct horse battery staple", &src, &enc).unwrap();
         decrypt_file("correct horse battery staple", &enc, &dec).unwrap();
         assert_eq!(std::fs::read(&dec).unwrap(), b"hello ripcord");
+    }
+
+    #[test]
+    fn encrypt_streaming_roundtrip_and_progress() {
+        use std::cell::Cell;
+        use std::io::Write as _;
+        let dir = tempfile_dir();
+        let src = dir.join("stream-plain.bin");
+        let enc = dir.join("stream-enc.age");
+        let dec = dir.join("stream-dec.bin");
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+        let seen = Cell::new(0u64);
+        let mut out = std::fs::File::create(&enc).unwrap();
+        let total = encrypt_streaming(
+            "pw-stream",
+            &src,
+            &mut out,
+            Some(&mut |done| seen.set(done)),
+        )
+        .unwrap();
+        out.flush().unwrap();
+        assert_eq!(total, payload.len() as u64);
+        assert_eq!(seen.get(), payload.len() as u64);
+        decrypt_file("pw-stream", &enc, &dec).unwrap();
+        assert_eq!(std::fs::read(&dec).unwrap(), payload);
     }
 
     fn tempfile_dir() -> PathBuf {

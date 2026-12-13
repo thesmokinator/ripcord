@@ -57,6 +57,13 @@ struct Inner {
     verify_total: usize,
     /// Worker count of the current pre-check.
     verify_workers: usize,
+    /// Total size of the file currently being processed, when known.
+    file_size: Option<u64>,
+    /// Bytes processed so far for the current file (downloaded,
+    /// encrypted, or uploaded depending on phase; shared counter).
+    file_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// When the current file started processing (for rate/ETA).
+    file_started_at: Option<Instant>,
 }
 
 /// Formats a byte count with binary units.
@@ -122,6 +129,33 @@ fn terminal_width() -> usize {
     100
 }
 
+/// Formats the live progress segment for the file currently being
+/// processed (`↑ done/total (pct%) · rate/s · ETA …`), when a file
+/// size is known.
+fn file_progress_segment(inner: &Inner) -> Option<String> {
+    let total = inner.file_size?;
+    if total == 0 {
+        return None;
+    }
+    let done = inner.file_done.load(std::sync::atomic::Ordering::Relaxed);
+    let pct = (done.saturating_mul(100) / total).min(100);
+    let mut seg = format!("↑ {}/{} ({pct}%)", human_bytes(done), human_bytes(total));
+    if let Some(t0) = inner.file_started_at {
+        let elapsed = t0.elapsed().as_secs_f64();
+        if elapsed >= 0.5 && done > 0 {
+            let rate = done as f64 / elapsed;
+            if rate > 0.0 {
+                seg.push_str(&format!(" · {}/s", human_bytes(rate as u64)));
+                if done < total {
+                    let eta = ((total - done) as f64 / rate) as u64;
+                    seg.push_str(&format!(" · ETA {}", fmt_elapsed(Duration::from_secs(eta))));
+                }
+            }
+        }
+    }
+    Some(seg)
+}
+
 /// Renders the one-line progress status for the current state.
 fn render(inner: &Inner, tty: bool) -> String {
     let total = inner
@@ -174,6 +208,12 @@ fn render(inner: &Inner, tty: bool) -> String {
                     line.push_str(" · ");
                     line.push_str(&disp);
                 }
+            }
+        }
+        if let Some(seg) = file_progress_segment(inner) {
+            if fits(&line, &seg) {
+                line.push_str(" · ");
+                line.push_str(&seg);
             }
         }
         if !inner.note.is_empty() && fits(&line, &inner.note) {
@@ -240,6 +280,9 @@ fn bump(inner: &mut Inner, rel: &str, downloaded: bool, copied_bytes: u64, is_er
     }
     inner.current = rel.to_string();
     inner.note = String::new();
+    inner.file_size = None;
+    inner.file_done.store(0, std::sync::atomic::Ordering::Relaxed);
+    inner.file_started_at = None;
 }
 
 /// Progress reporter for one plan run.
@@ -276,6 +319,9 @@ impl Progress {
             verify_counter: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             verify_total: 0,
             verify_workers: 0,
+            file_size: None,
+            file_done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            file_started_at: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = if tty {
@@ -400,6 +446,39 @@ impl Progress {
         self.info_line(&format!("✗ [{plan}] {rel}: {message}"));
     }
 
+    /// Marks the start of work on one file: shown path plus, when the
+    /// size is known (`size > 0`), a live `↑ done/total · rate · ETA`
+    /// segment driven by [`Progress::file_progress`].
+    pub fn file_started(&mut self, rel: &str, size: u64) {
+        if self.quiet {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.current = rel.to_string();
+        inner.note = String::new();
+        if size > 0 {
+            inner.file_size = Some(size);
+            inner.file_done.store(0, std::sync::atomic::Ordering::Relaxed);
+            inner.file_started_at = Some(Instant::now());
+        } else {
+            inner.file_size = None;
+            inner.file_started_at = None;
+        }
+    }
+
+    /// Updates the live byte counter for the current file (downloaded,
+    /// encrypted, or uploaded bytes, depending on phase).
+    pub fn file_progress(&mut self, done: u64) {
+        if self.quiet {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap()
+            .file_done
+            .store(done, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Reports an in-flight wait for one item (e.g. an iCloud download
     /// that has not completed yet), including bytes materialized so far
     /// when known. Cleared by the next [`Progress::item`] call.
@@ -470,6 +549,9 @@ mod tests {
             verify_counter: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(320)),
             verify_total: 495,
             verify_workers: 4,
+            file_size: None,
+            file_done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            file_started_at: None,
         }
     }
 
@@ -509,6 +591,21 @@ mod tests {
         assert!(line.contains("4 workers"), "{line}");
         let plain = render(&inner, false);
         assert!(plain.contains("verifying: 320/495 workers=4"), "{plain}");
+    }
+
+    #[test]
+    fn file_progress_segment_shows_size_rate_and_eta() {
+        let mut inner = sample_inner();
+        inner.file_size = Some(100 * 1024 * 1024);
+        inner.file_done.store(25 * 1024 * 1024, std::sync::atomic::Ordering::Relaxed);
+        inner.file_started_at = Some(Instant::now() - Duration::from_secs(5));
+        let seg = file_progress_segment(&inner).unwrap();
+        assert!(seg.contains("25.0 MiB/100.0 MiB (25%)"), "{seg}");
+        assert!(seg.contains("/s"), "{seg}");
+        assert!(seg.contains("ETA"), "{seg}");
+        // No size known -> no segment.
+        inner.file_size = None;
+        assert!(file_progress_segment(&inner).is_none());
     }
 
     #[test]

@@ -10,6 +10,35 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+/// Default encrypted upload via a temporary staging file, removed on
+/// every path (success or failure) so interrupted runs cannot leak
+/// full-size ciphertext copies.
+fn put_encrypted_staged<T: Store + ?Sized>(
+    store: &T,
+    rel: &str,
+    src: &Path,
+    passphrase: &str,
+    mtime: Option<std::time::SystemTime>,
+    mut on_progress: Option<&mut dyn FnMut(u64)>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let staged = std::env::temp_dir()
+        .join(format!("ripcord-enc-{}-{n}", std::process::id()));
+    let result = (|| {
+        crate::encrypt::encrypt_file(passphrase, src, &staged)?;
+        if let Some(cb) = &mut on_progress {
+            if let Ok(m) = std::fs::metadata(src) {
+                cb(m.len());
+            }
+        }
+        store.put_file(rel, &staged, mtime)
+    })();
+    let _ = std::fs::remove_file(&staged);
+    result
+}
+
 /// A destination object store.
 pub trait Store {
     /// Returns the size of an object, or `None` if absent.
@@ -17,6 +46,39 @@ pub trait Store {
     /// Uploads/copies a local file to `rel`, optionally preserving mtime
     /// (folder destinations only).
     fn put_file(&self, rel: &str, local: &Path, mtime: Option<std::time::SystemTime>) -> Result<()>;
+    /// Uploads a local file reporting cumulative uploaded bytes through
+    /// `progress` (per completed part where applicable). Default:
+    /// plain `put_file`, then a single final progress call.
+    fn put_file_progress(
+        &self,
+        rel: &str,
+        local: &Path,
+        mtime: Option<std::time::SystemTime>,
+        mut progress: Option<&mut dyn FnMut(u64)>,
+    ) -> Result<()> {
+        let size = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        self.put_file(rel, local, mtime)?;
+        if let Some(cb) = &mut progress {
+            cb(size);
+        }
+        Ok(())
+    }
+    /// Stores `src` age-encrypted at `rel`, reporting processed
+    /// plaintext bytes through `progress` where the implementation
+    /// streams. Default: encrypt to a temporary staging file (always
+    /// deleted afterwards, success or failure), then `put_file`.
+    /// Large-file implementations stream instead of staging a second
+    /// full copy on disk (see `S3Store` / `FolderStore` overrides).
+    fn put_encrypted_stream(
+        &self,
+        rel: &str,
+        src: &Path,
+        passphrase: &str,
+        mtime: Option<std::time::SystemTime>,
+        on_progress: Option<&mut dyn FnMut(u64)>,
+    ) -> Result<()> {
+        put_encrypted_staged(self, rel, src, passphrase, mtime, on_progress)
+    }
     /// Stores in-memory bytes at `rel`.
     fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<()>;
     /// Fetches an object fully into memory (state/manifest sized).
@@ -136,6 +198,41 @@ impl Store for FolderStore {
         Ok(())
     }
 
+    fn put_encrypted_stream(
+        &self,
+        rel: &str,
+        src: &Path,
+        passphrase: &str,
+        mtime: Option<std::time::SystemTime>,
+        on_progress: Option<&mut dyn FnMut(u64)>,
+    ) -> Result<()> {
+        // Stream-encrypt straight into a sibling temp file (no second
+        // full-size staging copy), then rename atomically.
+        let dest = self.path(rel)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = dest.with_extension(format!("ripcord-tmp-{}", std::process::id()));
+        let result = (|| -> Result<()> {
+            let mut out = std::fs::File::create(&tmp)
+                .with_context(|| format!("cannot create {}", tmp.display()))?;
+            crate::encrypt::encrypt_streaming(passphrase, src, &mut out, on_progress)?;
+            out.sync_all()?;
+            drop(out);
+            if let Some(t) = mtime {
+                let ft = filetime::FileTime::from_system_time(t);
+                let _ = filetime::set_file_times(&tmp, ft, ft);
+            }
+            std::fs::rename(&tmp, &dest)
+                .with_context(|| format!("cannot finalize {}", dest.display()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
     fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<()> {
         let dest = self.path(rel)?;
         if let Some(parent) = dest.parent() {
@@ -249,6 +346,54 @@ impl Store for S3Store {
     }
     fn put_file(&self, rel: &str, local: &Path, _mtime: Option<std::time::SystemTime>) -> Result<()> {
         self.client.put_file(rel, local)
+    }
+    fn put_file_progress(
+        &self,
+        rel: &str,
+        local: &Path,
+        _mtime: Option<std::time::SystemTime>,
+        progress: Option<&mut dyn FnMut(u64)>,
+    ) -> Result<()> {
+        self.client.put_file_progress(rel, local, progress)
+    }
+    fn put_encrypted_stream(
+        &self,
+        rel: &str,
+        src: &Path,
+        passphrase: &str,
+        mtime: Option<std::time::SystemTime>,
+        on_progress: Option<&mut dyn FnMut(u64)>,
+    ) -> Result<()> {
+        let size = std::fs::metadata(src)
+            .with_context(|| format!("cannot stat {}", src.display()))?
+            .len();
+        let Some((part_size, _count)) =
+            crate::s3::multipart_plan(size, crate::s3::multipart_threshold())
+        else {
+            // Small files: staged encryption + single PUT (default).
+            return put_encrypted_staged(self, rel, src, passphrase, mtime, on_progress);
+        };
+        // Large files: encrypt as a stream directly into multipart
+        // parts — no full-size staging file, bounded memory (one part),
+        // live upload progress from the session callbacks. Ciphertext
+        // size differs from plaintext by <1 KiB, so the session's
+        // uploaded-bytes counter is reported against the plaintext size.
+        let key = self.client.key_for(rel);
+        let mut extra = vec![("content-type".to_string(), "binary/octet-stream".to_string())];
+        if let Some(sse) = &self.client.server_side_encryption {
+            extra.push(("x-amz-server-side-encryption".to_string(), sse.clone()));
+        }
+        let mut session = crate::s3::MultipartUpload::new(
+            self.client.clone(), &key, &extra, part_size, on_progress,
+        )?;
+        let result = crate::encrypt::encrypt_streaming(passphrase, src, &mut session, None);
+        match result {
+            Ok(_) => session.finish(),
+            Err(e) => {
+                session.abort();
+                Err(e)
+            }
+        }
     }
     fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<()> {
         self.client.put_bytes(rel, bytes)

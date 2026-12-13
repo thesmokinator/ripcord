@@ -105,7 +105,7 @@ Files are processed **one at a time**, never all staged first (Photos is the exc
 1. Previous-run objects are existence-checked with a parallel HEAD pre-check (keep-alive connections; `RIPCORD_S3_HEAD_WORKERS`, default 4) — live `verifying X/Y` progress.
 2. The source is enumerated; iCloud items are materialized (downloaded) just before use, with the current file and downloaded bytes shown in the progress line.
 3. The file is hashed (SHA-256) and compared with the previous manifest: unchanged files are skipped or referenced, never re-uploaded.
-4. Changed/new files are optionally age-encrypted to a temp staging file, then uploaded (single PUT, or multipart above 64 MiB) and the staging file is deleted.
+4. Changed/new files are stored — age-encrypted and/or uploaded — with live per-file progress. Large encrypted files are encrypted as a stream directly into multipart parts (no full-size staging copy on disk); smaller encrypted files use a temporary staging file that is always deleted afterwards.
 5. Outcomes are appended to the run manifest every 50 items (crash-safe for `--resume`); state is saved at the end.
 
 Progress goes to stderr: a width-aware spinner with counters on a terminal (including a live count during the pre-check), periodic status lines otherwise. Item errors are reported immediately (persistent line above the spinner) *and* in the final report.
@@ -171,7 +171,7 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 
 ## S3 notes
 
-- Above 64 MiB (override: `RIPCORD_S3_MULTIPART_THRESHOLD_MB`) uploads use multipart upload: 16 MiB minimum parts, growing so a file never exceeds ~9 000 parts (50 GiB ≈ 3 200 × 16 MiB; 300 GB ≈ 34 MiB parts). Parts are uploaded sequentially, each retried independently; failed uploads are aborted best-effort.
+- Above 64 MiB (override: `RIPCORD_S3_MULTIPART_THRESHOLD_MB`) uploads use multipart upload: 16 MiB minimum parts, growing so a file never exceeds ~9 000 parts (50 GiB ≈ 3 200 × 16 MiB; 300 GB ≈ 34 MiB parts). Parts are uploaded sequentially, each retried independently; failed uploads are aborted best-effort. Encrypted large files stream straight into multipart parts, so neither a full-size staging copy nor a second read pass is needed.
 - Transient failures (network errors, HTTP 408/429/5xx) are retried with exponential backoff and jitter (5 attempts) for every operation.
 - If a run is killed mid-multipart, the incomplete upload is left in the bucket until you abort it with the provider tools or a lifecycle rule.
 

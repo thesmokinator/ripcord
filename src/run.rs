@@ -261,6 +261,49 @@ fn head_workers() -> usize {
         .clamp(1, 64)
 }
 
+/// Removes staging leftovers (`ripcord-stage-*` dirs, `ripcord-enc-*`
+/// files) from other, dead ripcord processes older than one hour.
+/// Best-effort: concurrent runs of this process keep their own paths
+/// (pid-scoped names), and fresh entries are never touched.
+fn cleanup_stale_staging() {
+    let tmp = std::env::temp_dir();
+    let Ok(rd) = std::fs::read_dir(&tmp) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(rest) = name
+            .strip_prefix("ripcord-stage-")
+            .or_else(|| name.strip_prefix("ripcord-enc-"))
+        else {
+            continue;
+        };
+        let Some(pid_s) = rest.split('-').next() else {
+            continue;
+        };
+        if pid_s.parse::<u32>().ok() == Some(my_pid) {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else {
+            continue;
+        };
+        let fresh = md
+            .modified()
+            .map(|t| t.elapsed().map(|d| d < Duration::from_secs(3600)).unwrap_or(false))
+            .unwrap_or(false);
+        if fresh {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Staging directory for objects being encrypted before upload.
 fn staging_dir() -> Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -299,6 +342,9 @@ pub fn run_plan(
     } else {
         Some(PlanLock::try_acquire(&lock_path(dest, &plan.name))?)
     };
+    if !dry_run {
+        cleanup_stale_staging();
+    }
 
     let mut state = load_state(store.as_ref())?;
     let plan_state_snapshot = state.plan_mut(&plan.name).clone();
@@ -377,7 +423,6 @@ pub fn run_plan(
 
     let providers = build_providers(cfg, plan);
     let download_timeout = Duration::from_secs(cfg.download_timeout(plan));
-    let stage = staging_dir()?;
     let mut report = RunReport {
         plan: plan.name.clone(),
         run_id: run_id.clone(),
@@ -482,6 +527,7 @@ pub fn run_plan(
                             }
                         }
                     }
+                    progress.file_started(&file.rel, file.size);
                     let outcome = process_file(
                         plan,
                         store.as_ref(),
@@ -490,9 +536,9 @@ pub fn run_plan(
                         prev_records.get(&file.rel),
                         &existing_prev,
                         passphrase.as_deref(),
-                        &stage,
                         dry_run,
                         &file,
+                        &mut progress,
                     );
                     match outcome {
                         Ok(rec) => {
@@ -610,7 +656,6 @@ pub fn run_plan(
         }
         save_state(store.as_ref(), &state)?;
     }
-    let _ = std::fs::remove_dir_all(&stage);
     progress.finish();
     Ok(report)
 }
@@ -636,9 +681,9 @@ fn process_file(
     prev: Option<&Record>,
     existing_prev: &HashSet<String>,
     passphrase: Option<&str>,
-    stage: &Path,
     dry_run: bool,
     file: &SourceFile,
+    progress: &mut crate::progress::Progress,
 ) -> Result<Record> {
     let name = record_name(plan, passphrase, &file.rel);
     let dest_key = object_key(root, &name, plan.encrypt);
@@ -683,7 +728,8 @@ fn process_file(
         }
     }
 
-    // New or changed: hash, stage (encrypt when needed), store.
+    // New or changed: hash, then store (encrypting as a stream when
+    // the destination supports it — no full-size staging copy).
     let hash = hash_file(&file.local_path)?;
     base.sha256 = Some(hash);
     if dry_run {
@@ -691,13 +737,24 @@ fn process_file(
     }
     if plan.encrypt {
         let pass = passphrase.unwrap_or_default();
-        let staged = stage.join(format!("{name}.age"));
-        crate::encrypt::encrypt_file(pass, &file.local_path, &staged)
-            .with_context(|| format!("encrypting {}", file.rel))?;
-        store.put_file(&dest_key, &staged, file.mtime)?;
-        let _ = std::fs::remove_file(&staged);
+        let mut on_progress = |done: u64| progress.file_progress(done);
+        store
+            .put_encrypted_stream(
+                &dest_key,
+                &file.local_path,
+                pass,
+                file.mtime,
+                Some(&mut on_progress),
+            )
+            .with_context(|| format!("encrypting/uploading {}", file.rel))?;
     } else {
-        store.put_file(&dest_key, &file.local_path, file.mtime)?;
+        let mut on_progress = |done: u64| progress.file_progress(done);
+        store.put_file_progress(
+            &dest_key,
+            &file.local_path,
+            file.mtime,
+            Some(&mut on_progress),
+        )?;
     }
     Ok(base)
 }

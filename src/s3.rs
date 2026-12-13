@@ -103,7 +103,7 @@ pub fn multipart_plan(size: u64, threshold: u64) -> Option<(u64, u64)> {
 }
 
 /// Multipart threshold from `RIPCORD_S3_MULTIPART_THRESHOLD_MB`.
-fn multipart_threshold() -> u64 {
+pub(crate) fn multipart_threshold() -> u64 {
     match std::env::var("RIPCORD_S3_MULTIPART_THRESHOLD_MB") {
         Ok(v) => v.trim().parse::<u64>().map(|mb| mb * 1024 * 1024).unwrap_or(MULTIPART_THRESHOLD_DEFAULT),
         Err(_) => MULTIPART_THRESHOLD_DEFAULT,
@@ -242,6 +242,133 @@ pub struct S3Client {
     /// Shared HTTP agent: pooling + keep-alive, so requests reuse warm
     /// TCP/TLS connections instead of paying a full handshake each.
     pub agent: ureq::Agent,
+}
+
+/// A streaming multipart upload session.
+///
+/// Bytes written through [`std::io::Write`] are buffered and uploaded
+/// as parts of `part_size` bytes; [`MultipartUpload::finish`] flushes
+/// the final partial part and completes the upload. `on_progress`
+/// receives cumulative uploaded bytes after each part. Dropping the
+/// session without `finish` leaves the upload incomplete (abort it
+/// explicitly via [`MultipartUpload::abort`] on error paths).
+pub(crate) struct MultipartUpload<C: FnMut(u64)> {
+    client: S3Client,
+    key: String,
+    upload_id: String,
+    part_size: u64,
+    buffer: Vec<u8>,
+    part_number: u64,
+    parts: Vec<(u64, String)>,
+    uploaded: u64,
+    on_progress: Option<C>,
+}
+
+impl<C: FnMut(u64)> MultipartUpload<C> {
+    /// Creates a new multipart upload. `extra` headers (e.g. content
+    /// type, SSE) are sent on the create request.
+    pub fn new(
+        client: S3Client,
+        key: &str,
+        extra: &[(String, String)],
+        part_size: u64,
+        on_progress: Option<C>,
+    ) -> Result<Self> {
+        let resp = client.request(
+            "POST", key,
+            &[("uploads".to_string(), String::new())],
+            extra, &sha256_hex(b""), None, None,
+        )?;
+        let xml = resp.into_string().unwrap_or_default();
+        let upload_id = extract_first(&xml, "UploadId")
+            .with_context(|| format!("S3 CreateMultipartUpload for {key} returned no UploadId: {xml}"))?;
+        Ok(MultipartUpload {
+            client,
+            key: key.to_string(),
+            upload_id,
+            part_size,
+            buffer: Vec::with_capacity(part_size as usize),
+            part_number: 0,
+            parts: Vec::new(),
+            uploaded: 0,
+            on_progress,
+        })
+    }
+
+    fn upload_part(&mut self, part: Vec<u8>) -> Result<()> {
+        self.part_number += 1;
+        let number = self.part_number;
+        let resp = self.client.request(
+            "PUT", &self.key,
+            &[
+                ("partNumber".to_string(), number.to_string()),
+                ("uploadId".to_string(), self.upload_id.clone()),
+            ],
+            &[], &sha256_hex(&part), None, Some(&part),
+        )?;
+        let etag = resp.header("ETag").unwrap_or("").to_string();
+        self.uploaded += part.len() as u64;
+        if let Some(cb) = &mut self.on_progress {
+            cb(self.uploaded);
+        }
+        self.parts.push((number, etag));
+        Ok(())
+    }
+
+    /// Aborts the upload (best effort): uploaded parts are discarded
+    /// server-side and not billed.
+    pub fn abort(&mut self) {
+        let _ = self.client.request(
+            "DELETE", &self.key,
+            &[("uploadId".to_string(), self.upload_id.clone())],
+            &[], &sha256_hex(b""), None, None,
+        );
+    }
+
+    /// Flushes the final partial part (if any) and completes the upload.
+    pub fn finish(mut self) -> Result<()> {
+        if !self.buffer.is_empty() {
+            let part = std::mem::take(&mut self.buffer);
+            self.upload_part(part)?;
+        }
+        if self.parts.is_empty() {
+            anyhow::bail!("multipart upload for {} finished with no parts", self.key);
+        }
+        let mut xml =
+            String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUpload>");
+        for (number, etag) in &self.parts {
+            xml.push_str(&format!(
+                "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>",
+                xml_escape(etag)
+            ));
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let resp = self.client.request(
+            "POST", &self.key,
+            &[("uploadId".to_string(), self.upload_id.clone())],
+            &[], &sha256_hex(xml.as_bytes()), None, Some(xml.as_bytes()),
+        )?;
+        let body = resp.into_string().unwrap_or_default();
+        if body.contains("<Error>") {
+            anyhow::bail!("S3 CompleteMultipartUpload for {} failed: {body}", self.key);
+        }
+        Ok(())
+    }
+}
+
+impl<C: FnMut(u64)> std::io::Write for MultipartUpload<C> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        while self.buffer.len() >= self.part_size as usize {
+            let part: Vec<u8> = self.buffer.drain(..self.part_size as usize).collect();
+            self.upload_part(part).map_err(std::io::Error::other)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl S3Client {
@@ -387,6 +514,18 @@ impl S3Client {
     /// the multipart threshold use S3 multipart upload (with per-part
     /// retry); smaller files use a single PUT.
     pub fn put_file(&self, rel_key: &str, local_path: &Path) -> Result<()> {
+        self.put_file_progress(rel_key, local_path, None)
+    }
+
+    /// Like [`S3Client::put_file`], reporting cumulative uploaded bytes
+    /// through `progress` (per completed part for multipart uploads;
+    /// once at the end for single-part uploads).
+    pub fn put_file_progress(
+        &self,
+        rel_key: &str,
+        local_path: &Path,
+        mut progress: Option<&mut dyn FnMut(u64)>,
+    ) -> Result<()> {
         let key = self.key_for(rel_key);
         let mut extra = vec![("content-type".to_string(), "binary/octet-stream".to_string())];
         if let Some(sse) = &self.server_side_encryption {
@@ -396,88 +535,30 @@ impl S3Client {
             .with_context(|| format!("cannot stat {}", local_path.display()))?
             .len();
         if let Some((part_size, _count)) = multipart_plan(size, multipart_threshold()) {
-            return self.multipart_upload(&key, local_path, part_size, &extra);
+            let mut session =
+                MultipartUpload::new(self.clone(), &key, &extra, part_size, progress.take())?;
+            let result = (|| -> Result<()> {
+                let mut reader = std::io::BufReader::new(
+                    std::fs::File::open(local_path)
+                        .with_context(|| format!("cannot open {}", local_path.display()))?,
+                );
+                std::io::copy(&mut reader, &mut session)?;
+                Ok(())
+            })();
+            return match result {
+                Ok(()) => session.finish(),
+                Err(e) => {
+                    session.abort();
+                    Err(e)
+                }
+            };
         }
         let payload_hash = sha256_file(local_path)?;
         self.request("PUT", &key, &[], &extra, &payload_hash, Some(local_path), None)?;
-        Ok(())
-    }
-
-    /// Multipart upload: create, upload parts sequentially (each PUT is
-    /// signed with its own payload hash and retried independently),
-    /// then complete. On failure the upload is aborted best-effort so
-    /// no parts are billed; a killed process can still leave an
-    /// incomplete upload behind (abort it via the provider or a
-    /// lifecycle rule).
-    fn multipart_upload(
-        &self,
-        key: &str,
-        local_path: &Path,
-        part_size: u64,
-        extra: &[(String, String)],
-    ) -> Result<()> {
-        let resp = self.request(
-            "POST", key,
-            &[("uploads".to_string(), String::new())],
-            extra, &sha256_hex(b""), None, None,
-        )?;
-        let xml = resp.into_string().unwrap_or_default();
-        let upload_id = extract_first(&xml, "UploadId")
-            .with_context(|| format!("S3 CreateMultipartUpload for {key} returned no UploadId: {xml}"))?;
-
-        let attempt = |client: &S3Client| -> Result<()> {
-            let mut reader = std::io::BufReader::new(
-                std::fs::File::open(local_path)
-                    .with_context(|| format!("cannot open {}", local_path.display()))?,
-            );
-            let mut parts_xml =
-                String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUpload>");
-            let mut number: u64 = 0;
-            loop {
-                let mut buf = Vec::with_capacity(part_size as usize);
-                let n = std::io::Read::take(&mut reader, part_size).read_to_end(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                number += 1;
-                let part_resp = client.request(
-                    "PUT", key,
-                    &[
-                        ("partNumber".to_string(), number.to_string()),
-                        ("uploadId".to_string(), upload_id.clone()),
-                    ],
-                    &[], &sha256_hex(&buf), None, Some(&buf),
-                )?;
-                let etag = part_resp.header("ETag").unwrap_or("").to_string();
-                parts_xml.push_str(&format!(
-                    "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>",
-                    xml_escape(&etag)
-                ));
-            }
-            parts_xml.push_str("</CompleteMultipartUpload>");
-            let resp = client.request(
-                "POST", key,
-                &[("uploadId".to_string(), upload_id.clone())],
-                &[], &sha256_hex(parts_xml.as_bytes()), None, Some(parts_xml.as_bytes()),
-            )?;
-            let body = resp.into_string().unwrap_or_default();
-            if body.contains("<Error>") {
-                anyhow::bail!("S3 CompleteMultipartUpload for {key} failed: {body}");
-            }
-            Ok(())
-        };
-
-        match attempt(self) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = self.request(
-                    "DELETE", key,
-                    &[("uploadId".to_string(), upload_id)],
-                    &[], &sha256_hex(b""), None, None,
-                );
-                Err(e)
-            }
+        if let Some(cb) = progress {
+            cb(size);
         }
+        Ok(())
     }
 
     /// Uploads in-memory bytes to a destination-relative key.
