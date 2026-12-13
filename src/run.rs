@@ -209,6 +209,7 @@ pub fn build_providers<'a>(
 ) -> Vec<Box<dyn SourceProvider + 'a>> {
     let home = crate::config::home_dir();
     let timeout = cfg.download_timeout(plan);
+    let include_hidden = cfg.plan_include_hidden(plan);
     let mut providers: Vec<Box<dyn SourceProvider>> = Vec::new();
     for name in &plan.sources {
         match name.as_str() {
@@ -216,13 +217,14 @@ pub fn build_providers<'a>(
                 cfg.settings.photos_helper_path.clone(),
             ))),
             "icloud-drive" => {
-                providers.push(Box::new(ICloudDriveProvider::new(&home, timeout)))
+                providers.push(Box::new(ICloudDriveProvider::new(&home, timeout, include_hidden)))
             }
             other => {
                 if let Some(folder) = cfg.folder_source(other) {
                     providers.push(Box::new(FolderProvider::new(
                         folder.id.clone(),
                         folder.path.clone(),
+                        include_hidden,
                     )));
                 }
             }
@@ -233,6 +235,12 @@ pub fn build_providers<'a>(
 
 fn is_excluded(patterns: &[String], rel: &str) -> bool {
     patterns.iter().any(|p| glob_match(p, rel))
+}
+
+/// Whether any component below the source label starts with `.`
+/// (dotfiles such as `.DS_Store`, dot-directories and their contents).
+fn is_hidden_path(rel: &str) -> bool {
+    rel.split('/').skip(1).any(|c| c.len() > 1 && c.starts_with('.'))
 }
 
 fn unix_millis(t: Option<SystemTime>) -> Option<i64> {
@@ -385,6 +393,10 @@ pub fn run_plan(
                 }
                 SourceItem::File(mut file) => {
                     if is_excluded(&plan.exclude, &file.rel) {
+                        progress.item(&file.rel, false, 0, false);
+                        continue;
+                    }
+                    if !cfg.plan_include_hidden(plan) && is_hidden_path(&file.rel) {
                         progress.item(&file.rel, false, 0, false);
                         continue;
                     }

@@ -85,13 +85,18 @@ destination = "s3"
 mode = "incremental"
 encrypt = false
 sources = ["icloud-drive"]
-exclude = [".DS_Store"]
+exclude = ["__MACOSX/**"]
 ```
 
 Notes:
 
 - SMB/NFS/NAS destinations are ordinary mounted paths — ripcord does not
   speak SMB or NFS itself.
+- Hidden files (any path component starting with `.`, e.g. `.DS_Store`,
+  `._*` AppleDouble files, `.git/`) are skipped by default in every
+  source. Set `include_hidden = true` on a plan (or once in `[settings]`
+  for all plans) to keep them. Use `exclude` globs for a denylist of
+  visible paths (e.g. `__MACOSX/**`).
 - Secrets are referenced by **environment variable name only**
   (`passphrase_env`, `access_key_env`, `secret_key_env`). Never paste
   credentials into the config file.
@@ -232,6 +237,14 @@ ripcord helper-app --out ~/Applications
 # [settings]
 # photos_helper_path = "/Users/you/Applications/RipcordHelper.app/Contents/MacOS/RipcordHelper"
 ```
+
+**Staging note:** the exporter writes every original to a temporary
+directory under `$TMPDIR` first, together with its manifest; ripcord
+then uploads one asset at a time and deletes each staged file right
+after it is stored. Temporary disk use therefore starts at roughly the
+size of the whole export and shrinks during the upload. If a run is
+interrupted, staged files that were not yet uploaded remain in
+`$TMPDIR` until the next run or a manual cleanup.
 
 ## Limitations (v0.1)
 

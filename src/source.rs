@@ -101,11 +101,20 @@ type ScanResult = (Vec<PathBuf>, Vec<String>);
 
 /// Collects regular files under `root`, sorted by path. Symlinks to
 /// files are followed; broken symlinks and unreadable entries are
-/// reported through the returned error list by the caller.
-fn collect_files(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
+/// reported through the returned error list by the caller. Unless
+/// `include_hidden`, dotfiles and dot-directories are pruned during
+/// the walk (their subtrees are never descended into).
+fn collect_files(root: &Path, include_hidden: bool) -> (Vec<PathBuf>, Vec<String>) {
     let mut files = Vec::new();
     let mut errors = Vec::new();
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+    let walker = walkdir::WalkDir::new(root).follow_links(false).into_iter();
+    let filtered = walker.filter_entry(move |entry| {
+        if include_hidden || entry.depth() == 0 {
+            return true;
+        }
+        !entry.file_name().to_string_lossy().starts_with('.')
+    });
+    for entry in filtered {
         match entry {
             Ok(e) => {
                 if e.file_type().is_file() {
@@ -132,17 +141,19 @@ pub struct FolderProvider {
     pub id: String,
     /// Folder to back up.
     pub root: PathBuf,
+    /// Whether dotfiles/dot-directories are included.
+    pub include_hidden: bool,
     scan: std::sync::OnceLock<ScanResult>,
 }
 
 impl FolderProvider {
     fn scan(&self) -> &ScanResult {
-        self.scan.get_or_init(|| collect_files(&self.root))
+        self.scan.get_or_init(|| collect_files(&self.root, self.include_hidden))
     }
 
     /// Creates a provider for `root` under destination folder `id`.
-    pub fn new(id: String, root: PathBuf) -> Self {
-        FolderProvider { id, root, scan: std::sync::OnceLock::new() }
+    pub fn new(id: String, root: PathBuf, include_hidden: bool) -> Self {
+        FolderProvider { id, root, include_hidden, scan: std::sync::OnceLock::new() }
     }
 }
 
@@ -187,30 +198,34 @@ pub struct ICloudDriveProvider {
     pub root: PathBuf,
     /// Per-file download timeout.
     pub timeout: Duration,
+    /// Whether dotfiles/dot-directories are included.
+    pub include_hidden: bool,
     scan: std::sync::OnceLock<ScanResult>,
 }
 
 impl ICloudDriveProvider {
     /// Provider rooted at the standard personal iCloud Drive location.
-    pub fn new(home: &Path, timeout_secs: u64) -> Self {
+    pub fn new(home: &Path, timeout_secs: u64, include_hidden: bool) -> Self {
         ICloudDriveProvider {
             root: home.join("Library/Mobile Documents/com~apple~CloudDocs"),
             timeout: Duration::from_secs(timeout_secs.max(1)),
+            include_hidden,
             scan: std::sync::OnceLock::new(),
         }
     }
 
     /// Provider rooted at an explicit folder (tests / nonstandard setups).
-    pub fn with_root(root: PathBuf, timeout_secs: u64) -> Self {
+    pub fn with_root(root: PathBuf, timeout_secs: u64, include_hidden: bool) -> Self {
         ICloudDriveProvider {
             root,
             timeout: Duration::from_secs(timeout_secs.max(1)),
+            include_hidden,
             scan: std::sync::OnceLock::new(),
         }
     }
 
     fn scan(&self) -> &ScanResult {
-        self.scan.get_or_init(|| collect_files(&self.root))
+        self.scan.get_or_init(|| collect_files(&self.root, self.include_hidden))
     }
 }
 

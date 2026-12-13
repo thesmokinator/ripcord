@@ -152,6 +152,12 @@ pub struct Plan {
     /// path: `*` matches any characters except `/`, `**` any characters.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Include dotfiles and dot-directories. By default (`false`, or
+    /// unset) any path component starting with `.` — `.DS_Store` and
+    /// friends — is skipped in every source. `None` falls back to
+    /// `[settings] include_hidden`, then to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_hidden: Option<bool>,
     /// Per-plan override of the iCloud download timeout (seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_timeout_secs: Option<u64>,
@@ -187,6 +193,10 @@ pub struct Settings {
     /// Default iCloud download timeout per file (seconds, default 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_timeout_secs: Option<u64>,
+    /// Global default for including dotfiles/dot-directories in plans
+    /// that do not set `include_hidden` themselves (default: skip).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_hidden: Option<bool>,
 }
 
 /// The full ripcord configuration.
@@ -305,6 +315,12 @@ impl Config {
             .or(self.settings.download_timeout_secs)
             .unwrap_or(300)
     }
+
+    /// Resolves whether a plan includes hidden files: plan override,
+    /// then the global settings default, then `false` (skip hidden).
+    pub fn plan_include_hidden(&self, plan: &Plan) -> bool {
+        plan.include_hidden.or(self.settings.include_hidden).unwrap_or(false)
+    }
 }
 
 /// Returns the user's home directory.
@@ -399,7 +415,9 @@ destination = "s3"
 mode = "incremental"
 encrypt = false
 sources = ["icloud-drive"]
-exclude = [".DS_Store"]
+# Hidden files (.DS_Store etc.) are skipped by default in every source;
+# set include_hidden = true on a plan to keep them.
+exclude = ["__MACOSX/**"]
 "##;
 
 #[cfg(test)]

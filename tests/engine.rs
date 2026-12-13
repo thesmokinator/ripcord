@@ -32,6 +32,7 @@ fn cfg_with_plan(dest_path: PathBuf, src: PathBuf, mode: Mode, encrypt: bool, pa
             encrypt,
             passphrase_env: pass_env,
             exclude: vec![],
+            include_hidden: None,
             download_timeout_secs: None,
         }],
         sources: vec![FolderSource { id: "docs".to_string(), path: src }],
@@ -232,6 +233,42 @@ fn prune_removes_old_snapshots_and_keeps_latest_restorable() {
     // State no longer lists removed snapshots.
     let runs = ripcord::run::list_runs(&cfg, &plan).unwrap();
     assert_eq!(runs.len(), 2);
+}
+
+#[test]
+fn hidden_files_skipped_by_default_unless_opted_in() {
+    let root = temp_root("hidden");
+    let src = root.join("src");
+    write(&src.join("visible.txt"), "v");
+    write(&src.join(".DS_Store"), "junk");
+    write(&src.join(".hidden/secret.txt"), "s");
+    write(&src.join("sub/.hiddenfile"), "h");
+    write(&src.join("sub/visible2.txt"), "v2");
+    write(&src.join("__MACOSX/resource.bin"), "r");
+
+    // Default: hidden entries (dotfiles and dot-directories) skipped.
+    // __MACOSX is not hidden, so it is kept unless excluded by pattern.
+    let dest = root.join("dest");
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
+    let plan = cfg.plans[0].clone();
+    let r = run_plan(&cfg, &plan, false, false, false).unwrap();
+    assert_eq!(r.errors, 0);
+    assert_eq!(r.copied, 3, "visible.txt, sub/visible2.txt, __MACOSX/resource.bin");
+    assert!(dest.join("docs/visible.txt").exists());
+    assert!(!dest.join("docs/.DS_Store").exists());
+    assert!(!dest.join("docs/.hidden/secret.txt").exists());
+    assert!(!dest.join("docs/sub/.hiddenfile").exists());
+
+    // Opt-in per plan: everything is kept.
+    let dest2 = root.join("dest2");
+    let mut cfg2 = cfg_with_plan(dest2.clone(), src.clone(), Mode::Incremental, false, None);
+    cfg2.plans[0].include_hidden = Some(true);
+    let plan2 = cfg2.plans[0].clone();
+    let r2 = run_plan(&cfg2, &plan2, false, false, false).unwrap();
+    assert_eq!(r2.copied, 6);
+    assert!(dest2.join("docs/.DS_Store").exists());
+    assert!(dest2.join("docs/.hidden/secret.txt").exists());
+    assert!(dest2.join("docs/sub/.hiddenfile").exists());
 }
 
 #[test]
