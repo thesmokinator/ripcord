@@ -30,6 +30,20 @@ pub trait Store {
     fn copy(&self, src_rel: &str, dst_rel: &str) -> Result<()>;
     /// Lists destination-relative file keys under a prefix.
     fn list(&self, rel_prefix: &str) -> Result<Vec<String>>;
+    /// Returns the subset of `keys` that exists at the destination.
+    /// Default: sequential `head_size`. Object stores override with a
+    /// parallel pool — existence checks are read-only and latency-bound,
+    /// so this hides round-trip time without changing semantics.
+    fn head_many(
+        &self,
+        keys: &[String],
+        _workers: usize,
+    ) -> std::collections::HashSet<String> {
+        keys.iter()
+            .filter(|k| self.head_size(k).ok().flatten().is_some())
+            .cloned()
+            .collect()
+    }
     /// Whether this store is a mounted folder (hard-link capable).
     fn is_folder(&self) -> bool {
         false
@@ -244,6 +258,38 @@ impl Store for S3Store {
     }
     fn list(&self, rel_prefix: &str) -> Result<Vec<String>> {
         self.client.list_keys(rel_prefix)
+    }
+
+    fn head_many(
+        &self,
+        keys: &[String],
+        workers: usize,
+    ) -> std::collections::HashSet<String> {
+        let workers = workers.clamp(1, 64).max(1);
+        if keys.len() <= 1 || workers == 1 {
+            return keys
+                .iter()
+                .filter(|k| self.client.head_size(k).ok().flatten().is_some())
+                .cloned()
+                .collect();
+        }
+        let chunk = keys.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            for part in keys.chunks(chunk) {
+                let tx = tx.clone();
+                let client = &self.client;
+                scope.spawn(move || {
+                    for key in part {
+                        if client.head_size(key).ok().flatten().is_some() {
+                            let _ = tx.send(key.clone());
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            rx.into_iter().collect()
+        })
     }
 }
 

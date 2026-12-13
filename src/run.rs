@@ -150,6 +150,7 @@ pub fn open_store(dest: &Destination) -> Result<Box<dyn Store>> {
                     secret_key,
                     session_token,
                     server_side_encryption: server_side_encryption.clone(),
+                    agent: ureq::AgentBuilder::new().build(),
                 },
             }))
         }
@@ -248,6 +249,16 @@ fn unix_millis(t: Option<SystemTime>) -> Option<i64> {
         .map(|d| d.as_millis() as i64)
 }
 
+/// Number of parallel HEAD workers for the existence pre-check
+/// (`RIPCORD_S3_HEAD_WORKERS`, default 8, clamped 1..=64).
+fn head_workers() -> usize {
+    std::env::var("RIPCORD_S3_HEAD_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 64)
+}
+
 /// Staging directory for objects being encrypted before upload.
 fn staging_dir() -> Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -314,6 +325,32 @@ pub fn run_plan(
         Some(prev_id) => run_root(plan.mode, prev_id),
         None => String::new(),
     };
+    let mut progress = crate::progress::Progress::new(&plan.name, quiet);
+    // Parallel existence pre-check: one pass over the previous run's
+    // objects (workers hide round-trip latency), then the per-item loop
+    // consults this set instead of a serial HEAD per file.
+    let existing_prev: HashSet<String> = {
+        let keys: Vec<String> = prev_records
+            .values()
+            .filter(|p| p.status != Status::Error && p.status != Status::Deleted)
+            .map(|p| {
+                p.ref_key
+                    .clone()
+                    .unwrap_or_else(|| object_key(&prev_run_root, &p.name, plan.encrypt))
+            })
+            .collect();
+        if keys.is_empty() {
+            HashSet::new()
+        } else {
+            let workers = head_workers();
+            progress.info_line(&format!(
+                "[{}] verifying {} previous objects ({workers} workers)",
+                plan.name,
+                keys.len()
+            ));
+            store.head_many(&keys, workers)
+        }
+    };
     let mut records: Vec<Record> = Vec::new();
     let mut done_rels: HashSet<String> = HashSet::new();
     if resumed {
@@ -341,7 +378,6 @@ pub fn run_plan(
 
     let providers = build_providers(cfg, plan);
     let download_timeout = Duration::from_secs(cfg.download_timeout(plan));
-    let mut progress = crate::progress::Progress::new(&plan.name, quiet);
     let stage = staging_dir()?;
     let mut report = RunReport {
         plan: plan.name.clone(),
@@ -453,6 +489,7 @@ pub fn run_plan(
                         &root,
                         &prev_run_root,
                         prev_records.get(&file.rel),
+                        &existing_prev,
                         passphrase.as_deref(),
                         &stage,
                         dry_run,
@@ -598,6 +635,7 @@ fn process_file(
     root: &str,
     prev_run_root: &str,
     prev: Option<&Record>,
+    existing_prev: &HashSet<String>,
     passphrase: Option<&str>,
     stage: &Path,
     dry_run: bool,
@@ -629,7 +667,7 @@ fn process_file(
                 .ref_key
                 .clone()
                 .unwrap_or_else(|| object_key(prev_run_root, &prev.name, plan.encrypt));
-            let prev_exists = store.head_size(&prev_key).ok().flatten().is_some();
+            let prev_exists = existing_prev.contains(&prev_key);
             if prev_exists {
                 if mtime_equal {
                     base.sha256 = prev.sha256.clone();

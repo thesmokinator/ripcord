@@ -239,6 +239,9 @@ pub struct S3Client {
     pub session_token: Option<String>,
     /// Optional server-side encryption header value, e.g. `AES256`.
     pub server_side_encryption: Option<String>,
+    /// Shared HTTP agent: pooling + keep-alive, so requests reuse warm
+    /// TCP/TLS connections instead of paying a full handshake each.
+    pub agent: ureq::Agent,
 }
 
 impl S3Client {
@@ -335,11 +338,11 @@ impl S3Client {
             url = format!("{url}?{qs}");
         }
         let mut req = match method {
-            "GET" => ureq::get(&url),
-            "HEAD" => ureq::head(&url),
-            "PUT" => ureq::put(&url),
-            "POST" => ureq::post(&url),
-            "DELETE" => ureq::delete(&url),
+            "GET" => self.agent.get(&url),
+            "HEAD" => self.agent.head(&url),
+            "PUT" => self.agent.put(&url),
+            "POST" => self.agent.post(&url),
+            "DELETE" => self.agent.delete(&url),
             other => return Err(Fail::Fatal(format!("unsupported S3 method {other}"))),
         };
         for (k, v) in &headers {
@@ -602,7 +605,7 @@ impl S3Client {
                 .collect::<Vec<_>>()
                 .join("&");
             let url = format!("{}/{}/?{}", self.endpoint.trim_end_matches('/'), uri_encode_segment(&self.bucket), qs);
-            let mut req = ureq::get(&url)
+            let mut req = self.agent.get(&url)
                 .set("x-amz-content-sha256", &payload_hash)
                 .set("x-amz-date", &amz_date)
                 .set("Authorization", &auth);

@@ -307,6 +307,24 @@ impl Progress {
         }
     }
 
+    /// Writes a persistent informational line: above the spinner on a
+    /// TTY (redrawn underneath on the next tick), plain line otherwise.
+    pub fn info_line(&mut self, msg: &str) {
+        if self.quiet {
+            return;
+        }
+        let inner = self.inner.lock().unwrap();
+        let mut io = std::io::stderr().lock();
+        if self.tty {
+            let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
+            let shown = truncate_end(msg, limit);
+            let _ = write!(io, "\r\x1b[2K{shown}\n");
+        } else {
+            let _ = writeln!(io, "{msg}");
+        }
+        let _ = io.flush();
+    }
+
     /// Records a failed item and reports it immediately: on a TTY the
     /// error is written as a persistent line above the spinner (which
     /// the ticker redraws underneath); off-TTY it is printed as its own
@@ -315,18 +333,12 @@ impl Progress {
         if self.quiet {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
-        bump(&mut inner, rel, downloaded, 0, true);
-        let line = format!("✗ [{}] {}: {}", inner.plan, rel, message);
-        let mut io = std::io::stderr().lock();
-        if self.tty {
-            let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
-            let shown = truncate_end(&line, limit);
-            let _ = write!(io, "\r\x1b[2K{shown}\n");
-        } else {
-            let _ = writeln!(io, "{line}");
-        }
-        let _ = io.flush();
+        let plan = {
+            let mut inner = self.inner.lock().unwrap();
+            bump(&mut inner, rel, downloaded, 0, true);
+            inner.plan.clone()
+        };
+        self.info_line(&format!("✗ [{plan}] {rel}: {message}"));
     }
 
     /// Reports an in-flight wait for one item (e.g. an iCloud download
