@@ -1,0 +1,194 @@
+//! End-to-end engine tests with temp folders (no network, no Photos).
+
+use ripcord::config::{Config, Destination, FolderSource, Mode, Plan, Settings};
+use ripcord::run::{restore_plan, run_plan, verify_plan};
+use std::path::{Path, PathBuf};
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ripcord-it-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+fn cfg_with_plan(dest_path: PathBuf, src: PathBuf, mode: Mode, encrypt: bool, pass_env: Option<String>) -> Config {
+    Config {
+        destinations: vec![Destination::Folder {
+            id: "dest".to_string(),
+            path: dest_path,
+        }],
+        plans: vec![Plan {
+            name: "p".to_string(),
+            destination: "dest".to_string(),
+            mode,
+            sources: vec!["docs".to_string()],
+            encrypt,
+            passphrase_env: pass_env,
+            exclude: vec![],
+            download_timeout_secs: None,
+        }],
+        sources: vec![FolderSource { id: "docs".to_string(), path: src }],
+        settings: Settings::default(),
+    }
+}
+
+#[test]
+fn incremental_run_skip_and_update() {
+    let root = temp_root("incr");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "hello");
+    write(&src.join("sub/b.txt"), "world!!");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
+    let plan = cfg.plans[0].clone();
+
+    let r1 = run_plan(&cfg, &plan, false, false).unwrap();
+    assert_eq!(r1.errors, 0);
+    assert_eq!(r1.copied, 2);
+    assert_eq!(std::fs::read_to_string(dest.join("docs/a.txt")).unwrap(), "hello");
+    assert!(dest.join(".ripcord/state.json").exists());
+
+    let r2 = run_plan(&cfg, &plan, false, false).unwrap();
+    assert_eq!(r2.copied, 0);
+    assert_eq!(r2.skipped, 2);
+
+    // Change content (different length) -> recopied; other file skipped.
+    write(&src.join("a.txt"), "hello changed, longer");
+    let r3 = run_plan(&cfg, &plan, false, false).unwrap();
+    assert_eq!(r3.copied, 1);
+    assert_eq!(r3.skipped, 1);
+    assert_eq!(std::fs::read_to_string(dest.join("docs/a.txt")).unwrap(), "hello changed, longer");
+
+    assert!(verify_plan(&cfg, &plan, None).unwrap().is_empty());
+
+    // Restore reproduces the tree.
+    let out = root.join("out");
+    let n = restore_plan(&cfg, &plan, &out, None, None).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(std::fs::read_to_string(out.join("docs/sub/b.txt")).unwrap(), "world!!");
+}
+
+#[test]
+fn mirrored_moves_deletions_to_deleted() {
+    let root = temp_root("mirror");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("keep.txt"), "keep");
+    write(&src.join("gone.txt"), "gone-content");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Mirrored, false, None);
+    let plan = cfg.plans[0].clone();
+    run_plan(&cfg, &plan, false, false).unwrap();
+
+    std::fs::remove_file(src.join("gone.txt")).unwrap();
+    let r = run_plan(&cfg, &plan, false, false).unwrap();
+    assert_eq!(r.deleted, 1);
+    assert!(!dest.join("docs/gone.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("Deleted/docs/gone.txt")).unwrap(),
+        "gone-content"
+    );
+}
+
+#[test]
+fn snapshot_hardlinks_unchanged_files() {
+    let root = temp_root("snap");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("stable.bin"), "stable-content");
+    write(&src.join("changing.bin"), "v1");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Snapshot, false, None);
+    let plan = cfg.plans[0].clone();
+    let r1 = run_plan(&cfg, &plan, false, false).unwrap();
+    let snap1 = dest.join(&r1.run_id);
+
+    write(&src.join("changing.bin"), "v2-longer");
+    let r2 = run_plan(&cfg, &plan, false, false).unwrap();
+    let snap2 = dest.join(&r2.run_id);
+    assert_ne!(r1.run_id, r2.run_id);
+
+    // Both snapshots contain the full tree.
+    assert_eq!(std::fs::read_to_string(snap2.join("docs/stable.bin")).unwrap(), "stable-content");
+    assert_eq!(std::fs::read_to_string(snap2.join("docs/changing.bin")).unwrap(), "v2-longer");
+    assert_eq!(std::fs::read_to_string(snap1.join("docs/changing.bin")).unwrap(), "v1");
+
+    // Unchanged file shares an inode (hard link) across snapshots.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let i1 = std::fs::metadata(snap1.join("docs/stable.bin")).unwrap().ino();
+        let i2 = std::fs::metadata(snap2.join("docs/stable.bin")).unwrap().ino();
+        assert_eq!(i1, i2, "unchanged snapshot files must be hard-linked");
+        let c1 = std::fs::metadata(snap1.join("docs/changing.bin")).unwrap().ino();
+        let c2 = std::fs::metadata(snap2.join("docs/changing.bin")).unwrap().ino();
+        assert_ne!(c1, c2);
+    }
+}
+
+#[test]
+fn encrypted_run_hides_names_and_restores() {
+    std::env::set_var("RIPCORD_IT_PASSPHRASE", "test-passphrase-123");
+    let root = temp_root("enc");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("secret-plan.pdf"), "top secret content");
+
+    let cfg = cfg_with_plan(
+        dest.clone(),
+        src.clone(),
+        Mode::Incremental,
+        true,
+        Some("RIPCORD_IT_PASSPHRASE".to_string()),
+    );
+    let plan = cfg.plans[0].clone();
+    let r = run_plan(&cfg, &plan, false, false).unwrap();
+    assert_eq!(r.errors, 0);
+    assert_eq!(r.copied, 1);
+
+    // Destination reveals no plaintext name anywhere.
+    assert!(dest.join("manifest.jsonl.age").exists());
+    assert!(dest.join("RESTORE.md").exists());
+    assert!(dest.join("restore.sh").exists());
+    assert!(!dest.join("docs/secret-plan.pdf").exists());
+    let data_entries: Vec<_> = std::fs::read_dir(dest.join("data"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(data_entries.len(), 1);
+    let name = data_entries[0].file_name().to_string_lossy().to_string();
+    assert!(!name.contains("secret"));
+    let cipher = std::fs::read(dest.join("data").join(&name)).unwrap();
+    assert!(!String::from_utf8_lossy(&cipher).contains("top secret"));
+
+    // Restore with the passphrase reproduces name and content.
+    let out = root.join("out");
+    let n = restore_plan(&cfg, &plan, &out, None, Some("test-passphrase-123")).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        std::fs::read_to_string(out.join("docs/secret-plan.pdf")).unwrap(),
+        "top secret content"
+    );
+}
+
+#[test]
+fn dry_run_writes_nothing() {
+    let root = temp_root("dry");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "data");
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
+    let plan = cfg.plans[0].clone();
+    let r = run_plan(&cfg, &plan, true, false).unwrap();
+    assert!(r.dry_run);
+    assert_eq!(r.copied, 1);
+    assert!(!dest.join("docs/a.txt").exists());
+}

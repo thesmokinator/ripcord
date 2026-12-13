@@ -1,0 +1,64 @@
+//! macOS-only Foundation helpers for iCloud materialization.
+//!
+//! `start_download` asks `NSFileManager` to fetch a ubiquitous item;
+//! `downloading_status` reports `downloaded` / `downloading` /
+//! `notDownloaded` when Foundation can answer. On non-macOS targets both
+//! are no-ops (the caller falls back to `brctl`, also macOS-only, and
+//! then to file-presence heuristics).
+
+use std::path::Path;
+
+/// Requests that iCloud download the item at `path`.
+#[cfg(target_os = "macos")]
+pub fn start_download(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use objc2_foundation::{NSFileManager, NSURL};
+    let mgr = NSFileManager::defaultManager();
+    let url = NSURL::from_file_path(path)
+        .with_context(|| format!("cannot build URL for {}", path.display()))?;
+    mgr.startDownloadingUbiquitousItemAtURL_error(&url)
+        .map_err(|e| anyhow::anyhow!("startDownloadingUbiquitousItem failed: {e}"))?;
+    Ok(())
+}
+
+/// Reports the ubiquitous downloading status, normalized to
+/// `downloaded` / `notDownloaded` (and `current` mapped to `downloaded`),
+/// if Foundation can answer for this URL.
+#[cfg(target_os = "macos")]
+pub fn downloading_status(path: &Path) -> Option<String> {
+    use objc2::Message;
+    use objc2_foundation::{
+        NSArray, NSString, NSURL, NSURLUbiquitousItemDownloadingStatusCurrent,
+        NSURLUbiquitousItemDownloadingStatusDownloaded, NSURLUbiquitousItemDownloadingStatusKey,
+        NSURLUbiquitousItemDownloadingStatusNotDownloaded,
+    };
+    let url = NSURL::from_file_path(path)?;
+    // Foundation's resource-key/status statics are immutable constants.
+    unsafe {
+        let key = NSURLUbiquitousItemDownloadingStatusKey.retain();
+        let keys = NSArray::from_retained_slice(&[key]);
+        let values = url.resourceValuesForKeys_error(&keys).ok()?;
+        let obj = values.objectForKey(NSURLUbiquitousItemDownloadingStatusKey)?;
+        let ns: &NSString = obj.downcast_ref()?;
+        let raw = ns.to_string();
+        if raw == NSURLUbiquitousItemDownloadingStatusDownloaded.to_string()
+            || raw == NSURLUbiquitousItemDownloadingStatusCurrent.to_string()
+        {
+            Some("downloaded".to_string())
+        } else if raw == NSURLUbiquitousItemDownloadingStatusNotDownloaded.to_string() {
+            Some("notDownloaded".to_string())
+        } else {
+            Some(raw)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn start_download(_path: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("iCloud downloads are macOS-only")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn downloading_status(_path: &Path) -> Option<String> {
+    None
+}
