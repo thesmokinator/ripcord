@@ -16,7 +16,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          # Full fetch: shallow fetch-by-SHA fails on SHA-256 repos
+          # (actions/checkout#1843, still open upstream).
+          fetch-depth: 0
       - name: Install Rust (stable, clippy)
         uses: dtolnay/rust-toolchain@stable
         with:
