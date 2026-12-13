@@ -48,6 +48,8 @@ struct Inner {
     last_line_emit: Instant,
     /// Set when finished; the ticker thread exits.
     finished: bool,
+    /// Terminal width in columns (TTY rendering cap).
+    width: usize,
 }
 
 /// Formats a byte count with binary units.
@@ -88,6 +90,31 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
+/// Truncates from the end, keeping the beginning.
+fn truncate_end(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Terminal width in columns for stderr, via `ioctl(TIOCGWINSZ)`,
+/// falling back to `$COLUMNS`, then 100.
+fn terminal_width() -> usize {
+    #[cfg(unix)]
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+    }
+    if let Ok(cols) = std::env::var("COLUMNS") {
+        if let Ok(n) = cols.trim().parse::<usize>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    100
+}
+
 /// Renders the one-line progress status for the current state.
 fn render(inner: &Inner, tty: bool) -> String {
     let total = inner
@@ -103,23 +130,55 @@ fn render(inner: &Inner, tty: bool) -> String {
         tail.push_str(&format!(" · {}", inner.note));
     }
     if tty {
+        // Compact format: `⠙ [plan] Source done/total · file · ↓dl · ✗err · bytes · time`
+        // Optional segments are added only while they fit the terminal
+        // width (minus one column, so the line never wraps); the file
+        // segment is truncated from the left, preserving its end.
         let frame = SPINNER[(inner.started.elapsed().as_millis() / 120) as usize % SPINNER.len()];
-        let head = format!(
-            "{frame} [{}] {} {} {}/{} · downloaded {} · {} copied · {} · errors {}",
-            inner.plan,
-            inner.phase,
-            inner.source,
-            inner.done,
-            total,
-            inner.downloaded,
-            human_bytes(inner.bytes_copied),
-            elapsed,
-            inner.errors
+        let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
+        let mut line = format!(
+            "{frame} [{}] {} {}/{}",
+            inner.plan, inner.source, inner.done, total
         );
-        // Keep the line within a sane terminal width by trimming the
-        // tail (current path + note) from the left, preserving its end.
-        let budget = 160usize.saturating_sub(head.chars().count());
-        format!("{head}{}", truncate_tail(&tail, budget))
+        let mandatory = format!(" · {} · {}", human_bytes(inner.bytes_copied), elapsed);
+        let reserve = mandatory.chars().count();
+        let fits = |line: &str, seg: &str| -> bool {
+            line.chars().count() + 3 + seg.chars().count() + reserve <= limit
+        };
+        if !inner.current.is_empty() {
+            let avail = limit
+                .saturating_sub(line.chars().count() + reserve);
+            if avail > 3 {
+                let disp = truncate_tail(&inner.current, avail - 3);
+                if fits(&line, &disp) {
+                    line.push_str(" · ");
+                    line.push_str(&disp);
+                }
+            }
+        }
+        if !inner.note.is_empty() && fits(&line, &inner.note) {
+            line.push_str(" · ");
+            line.push_str(&inner.note);
+        }
+        if inner.downloaded > 0 {
+            let seg = format!("↓{}", inner.downloaded);
+            if fits(&line, &seg) {
+                line.push_str(" · ");
+                line.push_str(&seg);
+            }
+        }
+        if inner.errors > 0 {
+            let seg = format!("✗{}", inner.errors);
+            if fits(&line, &seg) {
+                line.push_str(" · ");
+                line.push_str(&seg);
+            }
+        }
+        line.push_str(&mandatory);
+        if line.chars().count() > limit {
+            line = truncate_end(&line, limit);
+        }
+        line
     } else {
         format!(
             "[{}] {} {}: {}/{} downloaded={} copied_bytes={} errors={} elapsed={}{}",
@@ -135,6 +194,23 @@ fn render(inner: &Inner, tty: bool) -> String {
             tail
         )
     }
+}
+
+/// Applies one processed item to the counters.
+fn bump(inner: &mut Inner, rel: &str, downloaded: bool, copied_bytes: u64, is_error: bool) {
+    if inner.phase == "enumerating" {
+        inner.phase = "backing up".to_string();
+    }
+    inner.done += 1;
+    if downloaded {
+        inner.downloaded += 1;
+    }
+    inner.bytes_copied += copied_bytes;
+    if is_error {
+        inner.errors += 1;
+    }
+    inner.current = rel.to_string();
+    inner.note = String::new();
 }
 
 /// Progress reporter for one plan run.
@@ -167,6 +243,7 @@ impl Progress {
             started: Instant::now(),
             last_line_emit: Instant::now(),
             finished: false,
+            width: if tty { terminal_width() } else { 100 },
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = if tty {
@@ -221,25 +298,35 @@ impl Progress {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        if inner.phase == "enumerating" {
-            inner.phase = "backing up".to_string();
-        }
-        inner.done += 1;
-        if downloaded {
-            inner.downloaded += 1;
-        }
-        inner.bytes_copied += copied_bytes;
-        if is_error {
-            inner.errors += 1;
-        }
-        inner.current = rel.to_string();
-        inner.note = String::new();
+        bump(&mut inner, rel, downloaded, copied_bytes, is_error);
         if !self.tty
             && (inner.done % 100 == 0 || inner.last_line_emit.elapsed() >= Duration::from_secs(10))
         {
             eprintln!("{}", render(&inner, false));
             inner.last_line_emit = Instant::now();
         }
+    }
+
+    /// Records a failed item and reports it immediately: on a TTY the
+    /// error is written as a persistent line above the spinner (which
+    /// the ticker redraws underneath); off-TTY it is printed as its own
+    /// line. Errors also remain in the final report and the manifest.
+    pub fn error(&mut self, rel: &str, downloaded: bool, message: &str) {
+        if self.quiet {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        bump(&mut inner, rel, downloaded, 0, true);
+        let line = format!("✗ [{}] {}: {}", inner.plan, rel, message);
+        let mut io = std::io::stderr().lock();
+        if self.tty {
+            let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
+            let shown = truncate_end(&line, limit);
+            let _ = write!(io, "\r\x1b[2K{shown}\n");
+        } else {
+            let _ = writeln!(io, "{line}");
+        }
+        let _ = io.flush();
     }
 
     /// Reports an in-flight wait for one item (e.g. an iCloud download
@@ -308,6 +395,7 @@ mod tests {
             started: Instant::now(),
             last_line_emit: Instant::now(),
             finished: false,
+            width: 200,
         }
     }
 
@@ -328,13 +416,27 @@ mod tests {
     #[test]
     fn render_shows_counters_and_current() {
         let line = render(&sample_inner(), true);
-        assert!(line.contains("[drive-b2]"), "{line}");
-        assert!(line.contains("1204/4231"), "{line}");
-        assert!(line.contains("downloaded 37"), "{line}");
+        assert!(line.contains("[drive-b2] Files 1204/4231"), "{line}");
         assert!(line.contains("contratto.pdf"), "{line}");
         assert!(line.contains("downloading from iCloud"), "{line}");
+        assert!(line.contains("↓37"), "{line}");
+        assert!(line.contains("✗1"), "{line}");
+        assert!(line.contains("774.4 MiB"), "{line}");
         let plain = render(&sample_inner(), false);
         assert!(plain.contains("downloaded=37"), "{plain}");
+    }
+
+    #[test]
+    fn render_never_exceeds_terminal_width() {
+        let mut inner = sample_inner();
+        inner.current = format!("Files/{}", "a".repeat(300));
+        inner.width = 200;
+        let line = render(&inner, true);
+        assert!(line.chars().count() <= 199, "len={} line={line}", line.chars().count());
+        inner.width = 40;
+        let narrow = render(&inner, true);
+        assert!(narrow.chars().count() <= 39, "len={} line={narrow}", narrow.chars().count());
+        assert!(narrow.contains("1204/4231"), "{narrow}");
     }
 
     #[test]
@@ -342,7 +444,7 @@ mod tests {
         let mut inner = sample_inner();
         inner.current = format!("Files/{}", "a".repeat(300));
         let line = render(&inner, true);
-        assert!(line.chars().count() <= 162, "len={} line={line}", line.chars().count());
+        assert!(line.chars().count() <= 199, "len={} line={line}", line.chars().count());
     }
 
     #[test]
@@ -350,6 +452,7 @@ mod tests {
         let mut p = Progress::new("p", true);
         p.enumerating("Files", Some(3));
         p.item("Files/a", true, 10, false);
+        p.error("Files/b", false, "boom");
         p.finish();
     }
 }

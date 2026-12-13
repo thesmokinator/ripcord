@@ -376,7 +376,7 @@ pub fn run_plan(
         for item in provider.items() {
             match item {
                 SourceItem::Error { rel, message, label } => {
-                    progress.item(&rel, false, 0, true);
+                    progress.error(&rel, false, &message);
                     let name = record_name(plan, passphrase.as_deref(), &rel);
                     records.push(Record::error(&label, &rel, &name, &message));
                     report.errors += 1;
@@ -416,7 +416,7 @@ pub fn run_plan(
                                 }
                             }
                             Err(e) => {
-                                progress.item(&file.rel, false, 0, true);
+                                progress.error(&file.rel, false, &format!("{e:#}"));
                                 let name = record_name(plan, passphrase.as_deref(), &file.rel);
                                 records.push(Record::error(
                                     &file.source_label,
@@ -472,7 +472,7 @@ pub fn run_plan(
                             records.push(rec);
                         }
                         Err(e) => {
-                            progress.item(&file.rel, file.downloaded, 0, true);
+                            progress.error(&file.rel, file.downloaded, &format!("{e:#}"));
                             let name = record_name(plan, passphrase.as_deref(), &file.rel);
                             records.push(Record::error(
                                 &file.source_label,

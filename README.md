@@ -126,9 +126,12 @@ ripcord --json status
 Exit codes: `0` success, `1` fatal error, `2` run completed with per-item
 errors (details in the manifest and the printed report).
 
-Progress is reported on stderr (spinner with counters on a terminal,
-periodic status lines otherwise; `--quiet` disables it). Stdout is never
-used for progress, so `--json` output stays machine-readable.
+Progress is reported on stderr (a width-aware spinner with per-source
+counters on a terminal, periodic status lines otherwise; `--quiet`
+disables it). Item errors are also reported immediately — as persistent
+lines above the spinner on a terminal, as their own lines otherwise —
+in addition to the final report and the manifest. Stdout is never used
+for progress, so `--json` output stays machine-readable.
 
 Scheduling: use `launchd` (or cron) to invoke `ripcord run --all` with the
 credential environment variables set. ripcord has no built-in daemon.
