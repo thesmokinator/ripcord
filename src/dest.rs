@@ -43,6 +43,31 @@ fn put_encrypted_staged<T: Store + ?Sized>(
     result
 }
 
+/// Sets atime+mtime of `path` to `t` (best effort). Unix: `utimensat`
+/// via libc (std's `fs::set_times` is still unstable on stable
+/// toolchains); other platforms: no-op.
+#[cfg(unix)]
+fn set_file_mtime(path: &Path, t: std::time::SystemTime) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let (sec, nsec) = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+        .unwrap_or((0, 0));
+    let times = [
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+        libc::timespec { tv_sec: sec, tv_nsec: nsec },
+    ];
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_file_mtime(_path: &Path, _t: std::time::SystemTime) {}
+
 /// A destination object store.
 pub trait Store {
     /// Returns the size of an object, or `None` if absent.
@@ -194,8 +219,7 @@ impl Store for FolderStore {
         std::fs::copy(local, &tmp)
             .with_context(|| format!("cannot copy {} -> {}", local.display(), dest.display()))?;
         if let Some(t) = mtime {
-            let ft = filetime::FileTime::from_system_time(t);
-            let _ = filetime::set_file_times(&tmp, ft, ft);
+            set_file_mtime(&tmp, t);
         }
         std::fs::rename(&tmp, &dest)
             .with_context(|| format!("cannot finalize {}", dest.display()))?;
@@ -229,8 +253,7 @@ impl Store for FolderStore {
             out.sync_all()?;
             drop(out);
             if let Some(t) = mtime {
-                let ft = filetime::FileTime::from_system_time(t);
-                let _ = filetime::set_file_times(&tmp, ft, ft);
+                set_file_mtime(&tmp, t);
             }
             std::fs::rename(&tmp, &dest)
                 .with_context(|| format!("cannot finalize {}", dest.display()))?;

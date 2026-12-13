@@ -15,9 +15,12 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::source::{SourceFile, SourceItem, SourceProvider};
+use crate::source::{SourceItem, SourceProvider};
+#[cfg(target_os = "macos")]
+use crate::source::SourceFile;
 
 /// Swift source of the PhotoKit exporter helper.
 pub const PHOTOS_EXPORTER_SWIFT: &str = r##"import Foundation
@@ -135,6 +138,7 @@ exit(0)
 "##;
 
 /// One line of the exporter's manifest.
+#[cfg(target_os = "macos")]
 #[derive(serde::Deserialize)]
 struct ExportEntry {
     rel: String,
@@ -201,6 +205,7 @@ pub fn ensure_exporter(configured: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(data))
@@ -228,6 +233,7 @@ impl PhotosProvider {
         PhotosProvider { helper_path }
     }
 
+    #[cfg(target_os = "macos")]
     fn run_export(&self) -> std::result::Result<PathBuf, String> {
         let exporter = ensure_exporter(self.helper_path.as_deref()).map_err(|e| format!("{e:#}"))?;
         let staging = std::env::temp_dir().join(format!(
@@ -266,11 +272,11 @@ impl SourceProvider for PhotosProvider {
     fn items(&self) -> Box<dyn Iterator<Item = SourceItem> + '_> {
         #[cfg(not(target_os = "macos"))]
         {
-            return Box::new(std::iter::once(SourceItem::Error {
+            Box::new(std::iter::once(SourceItem::Error {
                 label: "Photos".to_string(),
                 rel: "Photos".to_string(),
                 message: "the Photos source is macOS-only".to_string(),
-            }));
+            }))
         }
         #[cfg(target_os = "macos")]
         {
