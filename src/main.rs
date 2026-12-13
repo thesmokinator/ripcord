@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 /// ripcord command line.
 #[derive(Debug, Parser)]
-#[command(name = "ripcord", version, about = "Backup iCloud Photos and iCloud Drive to folders/S3, optionally age-encrypted")]
+#[command(name = "ripcord", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("RIPCORD_GIT_SHA"), ")"), about = "Backup iCloud Photos and iCloud Drive to folders/S3, optionally age-encrypted")]
 struct Cli {
     /// Path to the TOML configuration file.
     #[arg(long, global = true)]

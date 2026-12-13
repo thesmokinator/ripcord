@@ -532,7 +532,9 @@ impl MultipartUpload {
     /// Stops the workers and joins them. With resume state the
     /// server-side upload and its local state file are kept so a later
     /// run can resume; without one the upload is deleted server-side.
-    pub fn abort(&mut self) {
+    /// Returns the first worker error, if any, so callers can surface
+    /// the real cause instead of a generic cancellation.
+    pub fn abort(&mut self) -> Option<String> {
         self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.tx.take();
         for handle in self.workers.drain(..) {
@@ -544,6 +546,7 @@ impl MultipartUpload {
                 let _ = std::fs::remove_file(p);
             }
         }
+        self.error.lock().ok().and_then(|s| s.clone())
     }
 
     /// Flushes the final partial part (if any), drains the worker pool,
@@ -870,8 +873,13 @@ impl S3Client {
             return match result {
                 Ok(()) => session.finish(),
                 Err(e) => {
-                    session.abort();
-                    Err(e)
+                    let cause = session.abort();
+                    Err(match cause {
+                        Some(c) if !format!("{e:#}").contains(&c) => {
+                            e.context(format!("multipart worker error: {c}"))
+                        }
+                        _ => e,
+                    })
                 }
             };
         }
@@ -1176,10 +1184,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cancelled_write_embeds_worker_error() {
-        use std::io::Write as _;
-        let mut session = MultipartUpload {
+    fn dummy_session(error: Option<String>) -> MultipartUpload {
+        MultipartUpload {
             client: dummy_client(),
             key: "k".to_string(),
             upload_id: "u".to_string(),
@@ -1190,18 +1196,31 @@ mod tests {
             results_rx: None,
             workers: Vec::new(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            error: std::sync::Arc::new(std::sync::Mutex::new(Some(
-                "S3 PUT k failed: HTTP 500 boom".to_string(),
-            ))),
+            error: std::sync::Arc::new(std::sync::Mutex::new(error)),
             uploaded: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             on_progress: None,
             resumed_parts: Vec::new(),
             skip_parts: std::collections::HashSet::new(),
             resume_state: None,
             resume_path: None,
-        };
+        }
+    }
+
+    #[test]
+    fn cancelled_write_embeds_worker_error() {
+        use std::io::Write as _;
+        let mut session = dummy_session(Some("S3 PUT k failed: HTTP 500 boom".to_string()));
         let err = session.write(b"data").unwrap_err();
         assert!(err.to_string().contains("HTTP 500 boom"), "{err}");
+    }
+
+    #[test]
+    fn abort_returns_worker_error() {
+        let mut session = dummy_session(Some("S3 PUT k failed: HTTP 500 boom".to_string()));
+        let cause = session.abort();
+        assert_eq!(cause.as_deref(), Some("S3 PUT k failed: HTTP 500 boom"));
+        let mut clean = dummy_session(None);
+        assert_eq!(clean.abort(), None);
     }
 
     #[test]

@@ -422,8 +422,13 @@ impl Store for S3Store {
         match result {
             Ok(_) => session.finish(),
             Err(e) => {
-                session.abort();
-                Err(e)
+                let cause = session.abort();
+                Err(match cause {
+                    Some(c) if !format!("{e:#}").contains(&c) => {
+                        e.context(format!("multipart worker error: {c}"))
+                    }
+                    _ => e,
+                })
             }
         }
     }
