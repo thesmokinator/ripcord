@@ -181,7 +181,7 @@ ripcord helper-app --out ~/Applications
 
 ## Limitations (v0.1)
 
-- S3 uploads above 64 MiB use multipart upload (16 MiB minimum parts, growing so a file never exceeds ~9 000 parts; override the threshold with `RIPCORD_S3_MULTIPART_THRESHOLD_MB`). Transient failures (network errors, HTTP 408/429/5xx) are retried with backoff. Before copying, the previous run's objects are existence-checked with a parallel HEAD pre-check over keep-alive connections (`RIPCORD_S3_HEAD_WORKERS`, default 8). If a run is killed mid-multipart, the incomplete upload is left in the bucket: abort it with the provider tools or a lifecycle rule.
+- S3 uploads above 64 MiB use multipart upload (16 MiB minimum parts, growing so a file never exceeds ~9 000 parts; override the threshold with `RIPCORD_S3_MULTIPART_THRESHOLD_MB`). Transient failures (network errors, HTTP 408/429/5xx) are retried with backoff. Before copying, the previous run's objects are existence-checked with a parallel HEAD pre-check over keep-alive connections (`RIPCORD_S3_HEAD_WORKERS`, default 4). If a run is killed mid-multipart, the incomplete upload is left in the bucket: abort it with the provider tools or a lifecycle rule.
 - Photos originals are staged through a temporary directory (deleted as they are copied); peak temp-disk use can approach the library size if the run is interrupted mid-export.
 - Hash-skip decisions trust size+mtime first, content hash second.
 - macOS only for `photos` and `icloud-drive` materialization.

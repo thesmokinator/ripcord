@@ -34,13 +34,22 @@ pub trait Store {
     /// Default: sequential `head_size`. Object stores override with a
     /// parallel pool — existence checks are read-only and latency-bound,
     /// so this hides round-trip time without changing semantics.
+    /// `counter`, when given, is incremented once per checked key
+    /// (found or not) for live progress display.
     fn head_many(
         &self,
         keys: &[String],
         _workers: usize,
+        counter: Option<&std::sync::atomic::AtomicUsize>,
     ) -> std::collections::HashSet<String> {
         keys.iter()
-            .filter(|k| self.head_size(k).ok().flatten().is_some())
+            .filter(|k| {
+                let exists = self.head_size(k).ok().flatten().is_some();
+                if let Some(c) = counter {
+                    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                exists
+            })
             .cloned()
             .collect()
     }
@@ -264,12 +273,22 @@ impl Store for S3Store {
         &self,
         keys: &[String],
         workers: usize,
+        counter: Option<&std::sync::atomic::AtomicUsize>,
     ) -> std::collections::HashSet<String> {
+        let tick = |counter: Option<&std::sync::atomic::AtomicUsize>| {
+            if let Some(c) = counter {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
         let workers = workers.clamp(1, 64).max(1);
         if keys.len() <= 1 || workers == 1 {
             return keys
                 .iter()
-                .filter(|k| self.client.head_size(k).ok().flatten().is_some())
+                .filter(|k| {
+                    let exists = self.client.head_size(k).ok().flatten().is_some();
+                    tick(counter);
+                    exists
+                })
                 .cloned()
                 .collect();
         }
@@ -284,6 +303,7 @@ impl Store for S3Store {
                         if client.head_size(key).ok().flatten().is_some() {
                             let _ = tx.send(key.clone());
                         }
+                        tick(counter);
                     }
                 });
             }

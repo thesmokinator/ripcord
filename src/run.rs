@@ -250,12 +250,14 @@ fn unix_millis(t: Option<SystemTime>) -> Option<i64> {
 }
 
 /// Number of parallel HEAD workers for the existence pre-check
-/// (`RIPCORD_S3_HEAD_WORKERS`, default 8, clamped 1..=64).
+/// (`RIPCORD_S3_HEAD_WORKERS`, default 4, clamped 1..=64). Kept modest:
+/// B2 rate-limits aggressive connection counts, and 429s are retried
+/// with backoff.
 fn head_workers() -> usize {
     std::env::var("RIPCORD_S3_HEAD_WORKERS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(8)
+        .unwrap_or(4)
         .clamp(1, 64)
 }
 
@@ -343,12 +345,9 @@ pub fn run_plan(
             HashSet::new()
         } else {
             let workers = head_workers();
-            progress.info_line(&format!(
-                "[{}] verifying {} previous objects ({workers} workers)",
-                plan.name,
-                keys.len()
-            ));
-            store.head_many(&keys, workers)
+            progress.verifying_start(keys.len(), workers);
+            let counter = progress.verify_counter();
+            store.head_many(&keys, workers, Some(&counter))
         }
     };
     let mut records: Vec<Record> = Vec::new();

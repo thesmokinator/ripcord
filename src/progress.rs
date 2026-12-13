@@ -50,6 +50,13 @@ struct Inner {
     finished: bool,
     /// Terminal width in columns (TTY rendering cap).
     width: usize,
+    /// Objects checked so far in the current pre-check (shared with the
+    /// parallel HEAD workers via fetch-add).
+    verify_counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Total objects in the current pre-check.
+    verify_total: usize,
+    /// Worker count of the current pre-check.
+    verify_workers: usize,
 }
 
 /// Formats a byte count with binary units.
@@ -130,6 +137,19 @@ fn render(inner: &Inner, tty: bool) -> String {
         tail.push_str(&format!(" · {}", inner.note));
     }
     if tty {
+        if inner.phase == "verifying" {
+            let frame = SPINNER[(inner.started.elapsed().as_millis() / 120) as usize % SPINNER.len()];
+            let line = format!(
+                "{frame} [{}] verifying {}/{} · {} workers · {}",
+                inner.plan,
+                inner.verify_counter.load(std::sync::atomic::Ordering::Relaxed),
+                inner.verify_total,
+                inner.verify_workers,
+                elapsed
+            );
+            let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
+            return truncate_end(&line, limit);
+        }
         // Compact format: `⠙ [plan] Source done/total · file · ↓dl · ✗err · bytes · time`
         // Optional segments are added only while they fit the terminal
         // width (minus one column, so the line never wraps); the file
@@ -179,6 +199,15 @@ fn render(inner: &Inner, tty: bool) -> String {
             line = truncate_end(&line, limit);
         }
         line
+    } else if inner.phase == "verifying" {
+        format!(
+            "[{}] verifying: {}/{} workers={} elapsed={}",
+            inner.plan,
+            inner.verify_counter.load(std::sync::atomic::Ordering::Relaxed),
+            inner.verify_total,
+            inner.verify_workers,
+            elapsed
+        )
     } else {
         format!(
             "[{}] {} {}: {}/{} downloaded={} copied_bytes={} errors={} elapsed={}{}",
@@ -244,6 +273,9 @@ impl Progress {
             last_line_emit: Instant::now(),
             finished: false,
             width: if tty { terminal_width() } else { 100 },
+            verify_counter: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            verify_total: 0,
+            verify_workers: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = if tty {
@@ -269,6 +301,30 @@ impl Progress {
         Progress { inner, stop, handle, tty, quiet }
     }
 
+    /// Marks the start of the parallel existence pre-check. Workers
+    /// advance the shared counter returned by
+    /// [`Progress::verify_counter`] so the spinner shows live progress
+    /// instead of a frozen line during the check.
+    pub fn verifying_start(&mut self, total: usize, workers: usize) {
+        if self.quiet {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.phase = "verifying".to_string();
+        inner.verify_total = total;
+        inner.verify_workers = workers;
+        inner.verify_counter.store(0, std::sync::atomic::Ordering::Relaxed);
+        if !self.tty {
+            eprintln!("{}", render(&inner, false));
+            inner.last_line_emit = Instant::now();
+        }
+    }
+
+    /// Shared counter incremented by pre-check workers per checked key.
+    pub fn verify_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.inner.lock().unwrap().verify_counter.clone()
+    }
+
     /// Marks the start of a source: resets per-source counters and, for
     /// non-TTY output, emits an initial status line.
     pub fn enumerating(&mut self, source: &str, total: Option<usize>) {
@@ -285,6 +341,9 @@ impl Progress {
         inner.errors = 0;
         inner.current = String::new();
         inner.note = String::new();
+        inner.verify_total = 0;
+        inner.verify_workers = 0;
+        inner.verify_counter.store(0, std::sync::atomic::Ordering::Relaxed);
         if !self.tty {
             eprintln!("{}", render(&inner, false));
             inner.last_line_emit = Instant::now();
@@ -408,6 +467,9 @@ mod tests {
             last_line_emit: Instant::now(),
             finished: false,
             width: 200,
+            verify_counter: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(320)),
+            verify_total: 495,
+            verify_workers: 4,
         }
     }
 
@@ -436,6 +498,17 @@ mod tests {
         assert!(line.contains("774.4 MiB"), "{line}");
         let plain = render(&sample_inner(), false);
         assert!(plain.contains("downloaded=37"), "{plain}");
+    }
+
+    #[test]
+    fn render_verifying_shows_live_counter() {
+        let mut inner = sample_inner();
+        inner.phase = "verifying".to_string();
+        let line = render(&inner, true);
+        assert!(line.contains("[drive-b2] verifying 320/495"), "{line}");
+        assert!(line.contains("4 workers"), "{line}");
+        let plain = render(&inner, false);
+        assert!(plain.contains("verifying: 320/495 workers=4"), "{plain}");
     }
 
     #[test]
