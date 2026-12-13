@@ -108,8 +108,15 @@ ripcord run --all                               # run every plan in sequence
 ripcord run --plan drive-s3 --resume            # resume an interrupted run
 ripcord run --plan drive-s3 --dry-run           # preview only
 ripcord status                                  # last run per plan
+ripcord snapshots --plan photos-nas             # list runs/snapshots of a plan
 ripcord verify --plan photos-nas                # check manifest vs destination
 ripcord restore --plan photos-nas --out ~/restore
+ripcord restore --all --out ~/restore           # every plan, same output dir
+ripcord restore --plan photos-nas --run <run-id> --out ~/restore-old
+
+# retention: preview first, then apply
+ripcord prune --plan photos-nas --keep-last 7 --keep-daily 14
+ripcord prune --plan photos-nas --keep-last 7 --keep-daily 14 --yes
 
 # machine-readable output (progress stays on stderr)
 ripcord --json run --all
@@ -121,6 +128,38 @@ errors (details in the manifest and the printed report).
 
 Scheduling: use `launchd` (or cron) to invoke `ripcord run --all` with the
 credential environment variables set. ripcord has no built-in daemon.
+
+## Modes
+
+| | `incremental` | `mirrored` | `snapshot` |
+|---|---|---|---|
+| At the destination | One live tree, updated in place | Live tree plus `Deleted/` | One dated folder/prefix per run |
+| File deleted at the source | Left untouched at the destination (orphan) | Moved to `Deleted/…` | Absent from newer snapshots, present in older ones |
+| File modified at the source | Overwritten | Overwritten | New version in the new snapshot; old one intact |
+| Accidental mass deletion | Destination unaffected | Everything lands in `Deleted/`, recoverable | Next run is empty; earlier snapshots intact |
+| Restore | Copy the tree (no tool needed when unencrypted) | Copy the tree; deleted files are in `Deleted/` | Pick a run with `--run` and restore that point in time |
+| Storage cost | Minimal | One copy plus `Deleted/` orphans | Grows by changed files only (object stores reuse unchanged objects by reference) |
+
+All three modes remain available because different people need different
+things; `snapshot` is the recommended default for irreplaceable data such
+as Photos.
+
+## Retention (`prune`)
+
+`prune` applies to `snapshot` plans only. It keeps the newest N snapshots
+(`--keep-last`) plus the newest snapshot of each of the last D days
+(`--keep-daily`), and deletes everything else. The newest snapshot is
+always kept. Without `--yes`, prune is a dry run and deletes nothing.
+
+Safety rules:
+
+- Prune refuses to run while a plan run is in progress.
+- Objects referenced by any kept snapshot's manifest are never deleted,
+  even when they physically live under an older snapshot's prefix
+  (object-store snapshot reuse works by reference).
+- Never delete snapshot prefixes by hand: a newer snapshot may reference
+  objects stored under an older one, and deleting them breaks restores.
+  Always go through `prune`.
 
 ## On-disk layout
 
@@ -183,6 +222,7 @@ ripcord helper-app --out ~/Applications
   the run is interrupted mid-export.
 - Hash-skip decisions trust size+mtime first, content hash second.
 - macOS only for `photos` and `icloud-drive` materialization.
+- No automatic scheduling daemon; invoke `ripcord run` from launchd/cron.
 
 ## Development
 

@@ -1,0 +1,53 @@
+# ripcord example: encrypted Photos + iCloud Drive backups on Backblaze B2.
+#
+# One bucket, two prefixes (one destination entry per plan, so each plan
+# owns its state/manifests under its prefix). Credentials and passphrases
+# come from the named environment variables:
+#
+#   export RIPCORD_B2_KEY_ID=...            # B2 keyId
+#   export RIPCORD_B2_APPLICATION_KEY=...   # B2 applicationKey
+#   export RIPCORD_PHOTOS_PASSPHRASE=...    # age passphrase, photos plan
+#   export RIPCORD_DRIVE_PASSPHRASE=...     # age passphrase, drive plan
+#
+# Run with:  ripcord --config examples/b2.toml run --all
+
+[[destinations]]
+id = "b2-photos"
+kind = "s3"
+bucket = "thesmokinator-icloud"
+region = "eu-central-003"
+prefix = "photos"
+endpoint = "https://s3.eu-central-003.backblazeb2.com"
+access_key_env = "RIPCORD_B2_KEY_ID"
+secret_key_env = "RIPCORD_B2_APPLICATION_KEY"
+
+[[destinations]]
+id = "b2-drive"
+kind = "s3"
+bucket = "thesmokinator-icloud"
+region = "eu-central-003"
+prefix = "drive"
+endpoint = "https://s3.eu-central-003.backblazeb2.com"
+access_key_env = "RIPCORD_B2_KEY_ID"
+secret_key_env = "RIPCORD_B2_APPLICATION_KEY"
+
+# Photos: encrypted snapshots. On S3 only new/changed objects are
+# uploaded; unchanged files are referenced from earlier snapshots.
+# Retain with: ripcord prune --plan photos-b2 --keep-last 7 --keep-daily 14 --yes
+[[plans]]
+name = "photos-b2"
+destination = "b2-photos"
+mode = "snapshot"
+encrypt = true
+passphrase_env = "RIPCORD_PHOTOS_PASSPHRASE"
+sources = ["photos"]
+
+# iCloud Drive: encrypted snapshots as well (change to "mirrored" or
+# "incremental" if you prefer a single live tree).
+[[plans]]
+name = "drive-b2"
+destination = "b2-drive"
+mode = "snapshot"
+encrypt = true
+passphrase_env = "RIPCORD_DRIVE_PASSPHRASE"
+sources = ["icloud-drive"]
