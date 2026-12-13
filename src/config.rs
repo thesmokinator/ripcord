@@ -148,6 +148,13 @@ pub struct Plan {
     /// `[settings] include_hidden`, then to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_hidden: Option<bool>,
+    /// After a file was materialized from iCloud and stored
+    /// successfully, evict the local copy (`brctl evict`) to reclaim
+    /// disk. Unchanged evicted files are skipped in later runs via
+    /// placeholder metadata, without re-downloading. `None` falls back
+    /// to `[settings] evict_after_copy`, then to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_after_copy: Option<bool>,
     /// Per-plan override of the iCloud download timeout (seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_timeout_secs: Option<u64>,
@@ -187,6 +194,10 @@ pub struct Settings {
     /// that do not set `include_hidden` themselves (default: skip).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_hidden: Option<bool>,
+    /// Global default for evicting local iCloud copies after a
+    /// successful upload (default: keep local copies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_after_copy: Option<bool>,
 }
 
 /// The full ripcord configuration.
@@ -310,6 +321,13 @@ impl Config {
     /// then the global settings default, then `false` (skip hidden).
     pub fn plan_include_hidden(&self, plan: &Plan) -> bool {
         plan.include_hidden.or(self.settings.include_hidden).unwrap_or(false)
+    }
+
+    /// Resolves whether a plan evicts local iCloud copies after a
+    /// successful upload: plan override, then the global settings
+    /// default, then `false` (keep local copies).
+    pub fn plan_evict_after_copy(&self, plan: &Plan) -> bool {
+        plan.evict_after_copy.or(self.settings.evict_after_copy).unwrap_or(false)
     }
 }
 

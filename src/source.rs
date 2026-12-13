@@ -453,7 +453,20 @@ impl SourceProvider for ICloudDriveProvider {
                 p.clone()
             };
             let rel = format!("Files/{}", rel_string(&root, &real));
-            let (size, mtime) = metadata_of(&real);
+            let (mut size, mut mtime) = metadata_of(&real);
+            if !real.is_file() {
+                // Not materialized: placeholder metadata (size + mtime)
+                // lets the engine skip unchanged files without
+                // downloading them first.
+                if let Some((sz, mt)) = crate::macos::ubiquitous_metadata(&p) {
+                    if sz > 0 {
+                        size = sz;
+                    }
+                    if mtime.is_none() {
+                        mtime = mt;
+                    }
+                }
+            }
             SourceItem::File(SourceFile {
                 source_label: "Files".to_string(),
                 rel,

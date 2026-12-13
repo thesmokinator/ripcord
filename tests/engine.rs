@@ -33,6 +33,7 @@ fn cfg_with_plan(dest_path: PathBuf, src: PathBuf, mode: Mode, encrypt: bool, pa
             passphrase_env: pass_env,
             exclude: vec![],
             include_hidden: None,
+            evict_after_copy: None,
             download_timeout_secs: None,
         }],
         sources: vec![FolderSource { id: "docs".to_string(), path: src }],

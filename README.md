@@ -13,7 +13,7 @@ ripcord is written from scratch in Rust. It does not read backups made by other 
 - **Readable plain backups**: unencrypted plans are a normal file tree you can restore with Finder or `cp`, plus a JSON manifest per run.
 - **Optional age encryption**: contents *and* names encrypted (HMAC object names, encrypted manifest), with a standalone `restore.sh` in every encrypted backup.
 - **Resumable**: interrupted runs keep an in-progress manifest; continue with `--resume`.
-- **Tool-driven iCloud downloads**: placeholders are materialized by ripcord itself, with live progress and fail-fast errors instead of silent waits.
+- **Tool-driven iCloud downloads**: placeholders are materialized by ripcord itself, with live progress and fail-fast errors instead of silent waits; unchanged files are skipped from placeholder metadata without downloading, and `evict_after_copy` can reclaim local disk after upload.
 
 ## Quick start
 

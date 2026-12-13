@@ -244,6 +244,54 @@ fn is_hidden_path(rel: &str) -> bool {
     rel.split('/').skip(1).any(|c| c.len() > 1 && c.starts_with('.'))
 }
 
+/// Returns a manifest record when the file is unchanged according to
+/// its (possibly placeholder) metadata alone — same size and mtime as
+/// the previous run, with the previous object still present — so the
+/// engine can skip it without materializing (downloading) it first.
+/// Snapshot semantics (hard-link / by-reference reuse) are delegated
+/// to `finish_unchanged`.
+#[allow(clippy::too_many_arguments)]
+fn metadata_skip_record(
+    plan: &Plan,
+    store: &dyn Store,
+    root: &str,
+    prev_run_root: &str,
+    prev: Option<&Record>,
+    existing_prev: &HashSet<String>,
+    passphrase: Option<&str>,
+    file: &SourceFile,
+) -> Option<Record> {
+    let prev = prev.filter(|p| p.status != Status::Error && p.status != Status::Deleted)?;
+    if prev.size != file.size {
+        return None;
+    }
+    let mtime = unix_millis(file.mtime)?;
+    if prev.mtime != Some(mtime) {
+        return None;
+    }
+    let prev_key = prev
+        .ref_key
+        .clone()
+        .unwrap_or_else(|| object_key(prev_run_root, &prev.name, plan.encrypt));
+    if !existing_prev.contains(&prev_key) {
+        return None;
+    }
+    let name = record_name(plan, passphrase, &file.rel);
+    let base = Record {
+        source: file.source_label.clone(),
+        rel: file.rel.clone(),
+        name: name.clone(),
+        size: file.size,
+        sha256: prev.sha256.clone(),
+        mtime: Some(mtime),
+        status: Status::Skipped,
+        error: None,
+        ref_key: None,
+        downloaded: false,
+    };
+    finish_unchanged(plan, store, root, prev, &prev_key, base).ok()
+}
+
 fn unix_millis(t: Option<SystemTime>) -> Option<i64> {
     t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
@@ -456,7 +504,7 @@ pub fn run_plan(
     for provider in &providers {
         progress.enumerating(provider.label(), provider.count_hint());
         provider.kickoff_downloads();
-        for item in provider.items() {
+        'items: for item in provider.items() {
             match item {
                 SourceItem::Error { rel, message, label } => {
                     progress.error(&rel, false, &message);
@@ -480,67 +528,84 @@ pub fn run_plan(
                         progress.item(&file.rel, file.downloaded, 0, false);
                         continue; // already recorded by the interrupted run
                     }
-                    // Engine-driven materialization (iCloud Drive): the
-                    // progress reporter tracks the in-flight download and
-                    // stalls fail fast inside `materialize`.
-                    if file.materialize {
-                        let rel_for_progress = file.rel.clone();
-                        let mut on_wait = |_p: &Path, bytes: u64, expected: Option<u64>| {
-                            let hinted = expected.or_else(|| {
-                                prev_records
-                                    .get(&rel_for_progress)
-                                    .map(|r| r.size)
-                                    .filter(|s| *s > 0)
-                            });
-                            progress.waiting(&rel_for_progress, bytes, hinted);
-                        };
-                        let mat = crate::source::materialize(
-                            &file.local_path,
-                            download_timeout,
-                            Some(&mut on_wait),
-                        );
-                        match mat {
-                            Ok((real_path, downloaded)) => {
-                                file.local_path = real_path;
-                                file.downloaded = downloaded;
-                                if let Ok(m) = std::fs::metadata(&file.local_path) {
-                                    file.size = m.len();
-                                    file.mtime = m.modified().ok();
-                                }
+                    // Unchanged by placeholder metadata alone? Skip
+                    // without materializing (downloading) the file.
+                    // Otherwise engine-driven materialization: the
+                    // progress reporter tracks the in-flight download
+                    // and stalls fail fast inside `materialize`.
+                    let outcome = 'process: {
+                        if file.materialize {
+                            if let Some(rec) = metadata_skip_record(
+                                plan,
+                                store.as_ref(),
+                                &root,
+                                &prev_run_root,
+                                prev_records.get(&file.rel),
+                                &existing_prev,
+                                passphrase.as_deref(),
+                                &file,
+                            ) {
+                                break 'process Ok(rec);
                             }
-                            Err(e) => {
-                                progress.error(&file.rel, false, &format!("{e:#}"));
-                                let name = record_name(plan, passphrase.as_deref(), &file.rel);
-                                records.push(Record::error(
-                                    &file.source_label,
-                                    &file.rel,
-                                    &name,
-                                    format!("{e:#}"),
-                                ));
-                                report.errors += 1;
-                                report.error_details.push(format!("{}: {e:#}", file.rel));
-                                since_flush += 1;
-                                if since_flush >= 50 {
-                                    flush_manifest(store.as_ref(), &records)?;
-                                    since_flush = 0;
+                            let rel_for_progress = file.rel.clone();
+                            let mut on_wait = |_p: &Path, bytes: u64, expected: Option<u64>| {
+                                let hinted = expected.or_else(|| {
+                                    prev_records
+                                        .get(&rel_for_progress)
+                                        .map(|r| r.size)
+                                        .filter(|s| *s > 0)
+                                });
+                                progress.waiting(&rel_for_progress, bytes, hinted);
+                            };
+                            let mat = crate::source::materialize(
+                                &file.local_path,
+                                download_timeout,
+                                Some(&mut on_wait),
+                            );
+                            match mat {
+                                Ok((real_path, downloaded)) => {
+                                    file.local_path = real_path;
+                                    file.downloaded = downloaded;
+                                    if let Ok(m) = std::fs::metadata(&file.local_path) {
+                                        file.size = m.len();
+                                        file.mtime = m.modified().ok();
+                                    }
                                 }
-                                continue;
+                                Err(e) => {
+                                    progress.error(&file.rel, false, &format!("{e:#}"));
+                                    let name =
+                                        record_name(plan, passphrase.as_deref(), &file.rel);
+                                    records.push(Record::error(
+                                        &file.source_label,
+                                        &file.rel,
+                                        &name,
+                                        format!("{e:#}"),
+                                    ));
+                                    report.errors += 1;
+                                    report.error_details.push(format!("{}: {e:#}", file.rel));
+                                    since_flush += 1;
+                                    if since_flush >= 50 {
+                                        flush_manifest(store.as_ref(), &records)?;
+                                        since_flush = 0;
+                                    }
+                                    continue 'items;
+                                }
                             }
                         }
-                    }
-                    progress.file_started(&file.rel, file.size);
-                    let outcome = process_file(
-                        plan,
-                        store.as_ref(),
-                        &root,
-                        &prev_run_root,
-                        prev_records.get(&file.rel),
-                        &existing_prev,
-                        passphrase.as_deref(),
-                        dry_run,
-                        &file,
-                        &mut progress,
-                    );
+                        progress.file_started(&file.rel, file.size);
+                        process_file(
+                            plan,
+                            store.as_ref(),
+                            &root,
+                            &prev_run_root,
+                            prev_records.get(&file.rel),
+                            &existing_prev,
+                            passphrase.as_deref(),
+                            dry_run,
+                            &file,
+                            &mut progress,
+                        )
+                    };
                     match outcome {
                         Ok(rec) => {
                             match rec.status {
@@ -564,6 +629,24 @@ pub fn run_plan(
                                 if rec.status == Status::Copied { rec.size } else { 0 },
                                 rec.status == Status::Error,
                             );
+                            // Reclaim local space: the object is safely
+                            // stored (copied/skipped/reused all verify
+                            // presence), so evict the iCloud copy.
+                            if cfg.plan_evict_after_copy(plan)
+                                && file.materialize
+                                && rec.downloaded
+                                && matches!(
+                                    rec.status,
+                                    Status::Copied | Status::Skipped | Status::Reused
+                                )
+                            {
+                                if let Err(e) = crate::macos::evict(&file.local_path) {
+                                    progress.info_line(&format!(
+                                        "[{}] warning: could not evict {}: {e:#}",
+                                        plan.name, file.rel
+                                    ));
+                                }
+                            }
                             records.push(rec);
                         }
                         Err(e) => {
@@ -1168,5 +1251,105 @@ mod prune_tests {
         let keep = select_snapshots_to_keep(&snaps, 0, 0);
         assert_eq!(keep.len(), 1);
         assert!(keep.contains("20260102T100000-1-0"));
+    }
+}
+
+#[cfg(test)]
+mod metadata_skip_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_plan() -> Plan {
+        Plan {
+            name: "p".to_string(),
+            destination: "d".to_string(),
+            mode: Mode::Incremental,
+            sources: vec!["docs".to_string()],
+            encrypt: false,
+            passphrase_env: None,
+            exclude: Vec::new(),
+            include_hidden: None,
+            evict_after_copy: None,
+            download_timeout_secs: None,
+        }
+    }
+
+    fn prev_record(mtime_ms: i64) -> Record {
+        Record {
+            source: "docs".to_string(),
+            rel: "docs/a.txt".to_string(),
+            name: "docs/a.txt".to_string(),
+            size: 5,
+            sha256: Some("abc".to_string()),
+            mtime: Some(mtime_ms),
+            status: Status::Copied,
+            error: None,
+            ref_key: None,
+            downloaded: false,
+        }
+    }
+
+    fn source_file(size: u64, mtime_ms: u64) -> SourceFile {
+        SourceFile {
+            source_label: "docs".to_string(),
+            rel: "docs/a.txt".to_string(),
+            local_path: PathBuf::from("/nonexistent/a.txt"),
+            size,
+            mtime: Some(std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms)),
+            downloaded: false,
+            materialize: true,
+            temp_path: None,
+        }
+    }
+
+    #[test]
+    fn metadata_match_skips_without_touching_source() {
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-skip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FolderStore::new(dir).unwrap();
+        store.put_bytes("docs/a.txt", b"hello").unwrap();
+        let existing: HashSet<String> = ["docs/a.txt".to_string()].into_iter().collect();
+        let prev = prev_record(1_700_000_000_000);
+        let file = source_file(5, 1_700_000_000_000);
+        let rec = metadata_skip_record(
+            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file,
+        )
+        .expect("metadata match should skip");
+        assert_eq!(rec.status, Status::Skipped);
+        assert_eq!(rec.sha256.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn metadata_mismatch_or_missing_object_does_not_skip() {
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-skip-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FolderStore::new(dir).unwrap();
+        let existing: HashSet<String> = ["docs/a.txt".to_string()].into_iter().collect();
+        let prev = prev_record(1_700_000_000_000);
+        // mtime differs -> no skip (falls through to download + hash)
+        let file = source_file(5, 1_700_000_001_000);
+        assert!(metadata_skip_record(
+            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file
+        )
+        .is_none());
+        // size differs -> no skip
+        let file = source_file(6, 1_700_000_000_000);
+        assert!(metadata_skip_record(
+            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file
+        )
+        .is_none());
+        // object missing at destination -> no skip
+        let file = source_file(5, 1_700_000_000_000);
+        assert!(metadata_skip_record(
+            &test_plan(), &store, "", "", Some(&prev), &HashSet::new(), None, &file
+        )
+        .is_none());
+        // no previous record -> no skip
+        assert!(metadata_skip_record(
+            &test_plan(), &store, "", "", None, &existing, None, &file
+        )
+        .is_none());
     }
 }
