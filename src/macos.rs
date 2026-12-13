@@ -75,6 +75,45 @@ pub fn is_ubiquitous(_path: &Path) -> bool {
     false
 }
 
+/// Best-effort logical size of a ubiquitous item that may not be
+/// downloaded yet, from `NSURLFileSizeKey` / `NSURLTotalFileSizeKey`.
+/// Returns the maximum positive value reported, if any. Callers should
+/// sanity-check the result (e.g. against a placeholder's physical size)
+/// before treating it as the expected download total.
+#[cfg(target_os = "macos")]
+pub fn expected_file_size(path: &Path) -> Option<u64> {
+    use objc2::Message;
+    use objc2_foundation::{
+        NSArray, NSNumber, NSURL, NSURLFileSizeKey, NSURLTotalFileSizeKey,
+    };
+    let url = NSURL::from_file_path(path)?;
+    // Foundation's resource-key statics are immutable constants.
+    unsafe {
+        let keys = NSArray::from_retained_slice(&[
+            NSURLFileSizeKey.retain(),
+            NSURLTotalFileSizeKey.retain(),
+        ]);
+        let values = url.resourceValuesForKeys_error(&keys).ok()?;
+        let mut best: Option<u64> = None;
+        for key in [NSURLFileSizeKey, NSURLTotalFileSizeKey] {
+            if let Some(obj) = values.objectForKey(key) {
+                if let Some(num) = obj.downcast_ref::<NSNumber>() {
+                    let v = num.unsignedLongLongValue();
+                    if v > 0 {
+                        best = Some(best.map_or(v, |b| b.max(v)));
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn expected_file_size(_path: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn downloading_status(_path: &Path) -> Option<String> {
     None

@@ -294,8 +294,8 @@ pub fn brctl_download(path: &Path) -> Result<()> {
 }
 
 /// Progress callback invoked while an iCloud download is in flight:
-/// `(real_path, materialized_bytes_so_far)`.
-type ProgressCb<'a> = dyn FnMut(&Path, u64) + 'a;
+/// `(real_path, materialized_bytes_so_far, expected_total_size)`.
+type ProgressCb<'a> = dyn FnMut(&Path, u64, Option<u64>) + 'a;
 
 /// Materializes one iCloud item: triggers the download (NSFileManager on
 /// both the real and placeholder paths), polls with progress callbacks,
@@ -343,17 +343,29 @@ fn materialize_with<'a>(
     let mut last_change = std::time::Instant::now();
     let mut last_sig: Option<(bool, Option<u64>, Option<String>)> = None;
     let mut brctl_attempted = false;
+    // Best-known expected total size: Foundation may report the logical
+    // size before/without materialization; keep the maximum seen, but
+    // ignore values that are merely the placeholder's own small size.
+    let placeholder_len = std::fs::metadata(&placeholder).map(|m| m.len()).unwrap_or(0);
+    let mut expected: Option<u64> = None;
     loop {
         let ph_exists = placeholder.exists();
         let real_size = std::fs::metadata(&real).ok().filter(|m| m.is_file()).map(|m| m.len());
         let status = crate::macos::downloading_status(&real);
+        if let Some(cand) = crate::macos::expected_file_size(&real)
+            .or_else(|| crate::macos::expected_file_size(&placeholder))
+        {
+            if cand > placeholder_len {
+                expected = Some(expected.map_or(cand, |e| e.max(cand)));
+            }
+        }
         let sig = (ph_exists, real_size, status.clone());
         if last_sig.as_ref() != Some(&sig) {
             last_sig = Some(sig);
             last_change = std::time::Instant::now();
         }
         if let Some(cb) = on_progress.as_deref_mut() {
-            cb(&real, real_size.unwrap_or(0));
+            cb(&real, real_size.unwrap_or(0), expected);
         }
         let ready = match status.as_deref() {
             Some("downloaded") => !ph_exists && real.is_file(),

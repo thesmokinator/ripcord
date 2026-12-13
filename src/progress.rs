@@ -64,6 +64,8 @@ struct Inner {
     file_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// When the current file started processing (for rate/ETA).
     file_started_at: Option<Instant>,
+    /// Arrow for the live file segment: `↓` downloading, `↑` encrypting/uploading.
+    file_direction: &'static str,
 }
 
 /// Formats a byte count with binary units.
@@ -129,31 +131,39 @@ fn terminal_width() -> usize {
     100
 }
 
-/// Formats the live progress segment for the file currently being
-/// processed (`↑ done/total (pct%) · rate/s · ETA …`), when a file
-/// size is known.
-fn file_progress_segment(inner: &Inner) -> Option<String> {
+/// Live progress parts for the file currently being processed:
+/// `(core, rate, eta)` like
+/// `("↑ 25.0 MiB/100.0 MiB (25%)", Some("5.0 MiB/s"), Some("ETA 00:15"))`,
+/// when a file size is known.
+fn file_progress_parts(inner: &Inner) -> Option<(String, Option<String>, Option<String>)> {
     let total = inner.file_size?;
     if total == 0 {
         return None;
     }
     let done = inner.file_done.load(std::sync::atomic::Ordering::Relaxed);
     let pct = (done.saturating_mul(100) / total).min(100);
-    let mut seg = format!("↑ {}/{} ({pct}%)", human_bytes(done), human_bytes(total));
+    let core = format!(
+        "{} {}/{} ({pct}%)",
+        inner.file_direction,
+        human_bytes(done),
+        human_bytes(total)
+    );
+    let mut rate: Option<String> = None;
+    let mut eta: Option<String> = None;
     if let Some(t0) = inner.file_started_at {
         let elapsed = t0.elapsed().as_secs_f64();
         if elapsed >= 0.5 && done > 0 {
-            let rate = done as f64 / elapsed;
-            if rate > 0.0 {
-                seg.push_str(&format!(" · {}/s", human_bytes(rate as u64)));
+            let r = done as f64 / elapsed;
+            if r > 0.0 {
+                rate = Some(format!("{}/s", human_bytes(r as u64)));
                 if done < total {
-                    let eta = ((total - done) as f64 / rate) as u64;
-                    seg.push_str(&format!(" · ETA {}", fmt_elapsed(Duration::from_secs(eta))));
+                    let eta_secs = ((total - done) as f64 / r) as u64;
+                    eta = Some(format!("ETA {}", fmt_elapsed(Duration::from_secs(eta_secs))));
                 }
             }
         }
     }
-    Some(seg)
+    Some((core, rate, eta))
 }
 
 /// Renders the one-line progress status for the current state.
@@ -170,6 +180,9 @@ fn render(inner: &Inner, tty: bool) -> String {
     if !inner.note.is_empty() {
         tail.push_str(&format!(" · {}", inner.note));
     }
+    if let Some((core, _, _)) = file_progress_parts(inner) {
+        tail.push_str(&format!(" · {core}"));
+    }
     if tty {
         if inner.phase == "verifying" {
             let frame = SPINNER[(inner.started.elapsed().as_millis() / 120) as usize % SPINNER.len()];
@@ -184,7 +197,7 @@ fn render(inner: &Inner, tty: bool) -> String {
             let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
             return truncate_end(&line, limit);
         }
-        // Compact format: `⠙ [plan] Source done/total · file · ↓dl · ✗err · bytes · time`
+        // Compact format: `⠙ [plan] Source done/total · ↑done/total · rate · ETA · file · ↓dl · ✗err · bytes · time`
         // Optional segments are added only while they fit the terminal
         // width (minus one column, so the line never wraps); the file
         // segment is truncated from the left, preserving its end.
@@ -194,47 +207,51 @@ fn render(inner: &Inner, tty: bool) -> String {
             "{frame} [{}] {} {}/{}",
             inner.plan, inner.source, inner.done, total
         );
-        let mandatory = format!(" · {} · {}", human_bytes(inner.bytes_copied), elapsed);
-        let reserve = mandatory.chars().count();
-        let fits = |line: &str, seg: &str| -> bool {
-            line.chars().count() + 3 + seg.chars().count() + reserve <= limit
-        };
-        if !inner.current.is_empty() {
-            let avail = limit
-                .saturating_sub(line.chars().count() + reserve);
-            if avail > 3 {
-                let disp = truncate_tail(&inner.current, avail - 3);
-                if fits(&line, &disp) {
-                    line.push_str(" · ");
-                    line.push_str(&disp);
-                }
-            }
-        }
-        if let Some(seg) = file_progress_segment(inner) {
-            if fits(&line, &seg) {
+        // Segment priority (highest first): live file progress, then
+        // the (left-truncated) path, note, counters, global bytes, and
+        // finally elapsed — so a long path can never crowd out the
+        // progress information. Everything is capped at width-1.
+        let elapsed_reserve = elapsed.chars().count() + 3;
+        let push_seg = |line: &mut String, seg: &str, reserve: usize| -> bool {
+            if line.chars().count() + 3 + seg.chars().count() + reserve <= limit {
                 line.push_str(" · ");
-                line.push_str(&seg);
+                line.push_str(seg);
+                true
+            } else {
+                false
+            }
+        };
+        if let Some((core, rate, eta)) = file_progress_parts(inner) {
+            push_seg(&mut line, &core, elapsed_reserve);
+            if let Some(rate) = &rate {
+                push_seg(&mut line, rate, elapsed_reserve);
+            }
+            if let Some(eta) = &eta {
+                push_seg(&mut line, eta, elapsed_reserve);
             }
         }
-        if !inner.note.is_empty() && fits(&line, &inner.note) {
-            line.push_str(" · ");
-            line.push_str(&inner.note);
+        if !inner.current.is_empty() {
+            let avail = limit.saturating_sub(line.chars().count() + elapsed_reserve);
+            if avail > 6 {
+                let disp = truncate_tail(&inner.current, avail - 3);
+                push_seg(&mut line, &disp, elapsed_reserve);
+            }
+        }
+        if !inner.note.is_empty() {
+            let note = inner.note.clone();
+            push_seg(&mut line, &note, elapsed_reserve);
         }
         if inner.downloaded > 0 {
             let seg = format!("↓{}", inner.downloaded);
-            if fits(&line, &seg) {
-                line.push_str(" · ");
-                line.push_str(&seg);
-            }
+            push_seg(&mut line, &seg, elapsed_reserve);
         }
         if inner.errors > 0 {
             let seg = format!("✗{}", inner.errors);
-            if fits(&line, &seg) {
-                line.push_str(" · ");
-                line.push_str(&seg);
-            }
+            push_seg(&mut line, &seg, elapsed_reserve);
         }
-        line.push_str(&mandatory);
+        let global = human_bytes(inner.bytes_copied);
+        push_seg(&mut line, &global, elapsed_reserve);
+        push_seg(&mut line, &elapsed, 0);
         if line.chars().count() > limit {
             line = truncate_end(&line, limit);
         }
@@ -283,6 +300,7 @@ fn bump(inner: &mut Inner, rel: &str, downloaded: bool, copied_bytes: u64, is_er
     inner.file_size = None;
     inner.file_done.store(0, std::sync::atomic::Ordering::Relaxed);
     inner.file_started_at = None;
+    inner.file_direction = "↑";
 }
 
 /// Progress reporter for one plan run.
@@ -322,6 +340,7 @@ impl Progress {
             file_size: None,
             file_done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             file_started_at: None,
+            file_direction: "↑",
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = if tty {
@@ -456,6 +475,7 @@ impl Progress {
         let mut inner = self.inner.lock().unwrap();
         inner.current = rel.to_string();
         inner.note = String::new();
+        inner.file_direction = "↑";
         if size > 0 {
             inner.file_size = Some(size);
             inner.file_done.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -479,20 +499,37 @@ impl Progress {
             .store(done, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Reports an in-flight wait for one item (e.g. an iCloud download
-    /// that has not completed yet), including bytes materialized so far
-    /// when known. Cleared by the next [`Progress::item`] call.
-    pub fn waiting(&mut self, rel: &str, downloaded_bytes: Option<u64>) {
+    /// Reports an in-flight iCloud download: when the expected total
+    /// size is known, the live `↓ done/total · rate · ETA` segment
+    /// carries the information (no note); otherwise fall back to a
+    /// `downloading from iCloud · X so far` note. Cleared by the next
+    /// [`Progress::item`] call.
+    pub fn waiting(&mut self, rel: &str, downloaded_bytes: u64, expected_size: Option<u64>) {
         if self.quiet {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         inner.current = rel.to_string();
-        inner.note = match downloaded_bytes {
-            Some(bytes) if bytes > 0 => {
-                format!("downloading from iCloud · {} so far", human_bytes(bytes))
+        inner.file_direction = "↓";
+        inner
+            .file_done
+            .store(downloaded_bytes, std::sync::atomic::Ordering::Relaxed);
+        match expected_size.filter(|s| *s > 0) {
+            Some(expected) => {
+                if inner.file_started_at.is_none() {
+                    inner.file_started_at = Some(Instant::now());
+                }
+                inner.file_size = Some(expected);
+                inner.note = String::new();
             }
-            _ => "downloading from iCloud".to_string(),
+            None => {
+                inner.note = match downloaded_bytes {
+                    bytes if bytes > 0 => {
+                        format!("downloading from iCloud · {} so far", human_bytes(bytes))
+                    }
+                    _ => "downloading from iCloud".to_string(),
+                };
+            }
         };
     }
 
@@ -552,6 +589,7 @@ mod tests {
             file_size: None,
             file_done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             file_started_at: None,
+            file_direction: "↑",
         }
     }
 
@@ -594,18 +632,39 @@ mod tests {
     }
 
     #[test]
-    fn file_progress_segment_shows_size_rate_and_eta() {
+    fn file_progress_parts_show_size_rate_and_eta() {
         let mut inner = sample_inner();
         inner.file_size = Some(100 * 1024 * 1024);
         inner.file_done.store(25 * 1024 * 1024, std::sync::atomic::Ordering::Relaxed);
         inner.file_started_at = Some(Instant::now() - Duration::from_secs(5));
-        let seg = file_progress_segment(&inner).unwrap();
-        assert!(seg.contains("25.0 MiB/100.0 MiB (25%)"), "{seg}");
-        assert!(seg.contains("/s"), "{seg}");
-        assert!(seg.contains("ETA"), "{seg}");
-        // No size known -> no segment.
+        let (core, rate, eta) = file_progress_parts(&inner).unwrap();
+        assert!(core.contains("↑ 25.0 MiB/100.0 MiB (25%)"), "{core}");
+        assert!(rate.unwrap().contains("/s"));
+        assert!(eta.unwrap().contains("ETA"));
+        // No size known -> no parts.
         inner.file_size = None;
-        assert!(file_progress_segment(&inner).is_none());
+        assert!(file_progress_parts(&inner).is_none());
+    }
+
+    #[test]
+    fn render_prioritizes_file_progress_over_long_path() {
+        let mut inner = sample_inner();
+        inner.current =
+            "Files/Lavoro/Lab Technologies SA/Parallels/Windows 11.pvm/harddisk.hdd/harddisk.hdd.0.{5fbaabe3-6958-40ff-92a7-860e329aab41}.hds"
+                .to_string();
+        inner.file_size = Some(52 * 1024 * 1024 * 1024);
+        inner.file_done.store(1024 * 1024 * 1024, std::sync::atomic::Ordering::Relaxed);
+        inner.file_started_at = Some(Instant::now() - Duration::from_secs(10));
+        inner.width = 160;
+        let line = render(&inner, true);
+        assert!(line.chars().count() <= 159, "len={} line={line}", line.chars().count());
+        // Live progress survives despite the very long path.
+        assert!(line.contains("↑ 1.0 GiB/52.0 GiB (1%)"), "{line}");
+        assert!(line.contains("/s"), "{line}");
+        assert!(line.contains("ETA"), "{line}");
+        // Path shown only as its truncated tail.
+        assert!(line.contains("harddisk.hdd"), "{line}");
+        assert!(!line.contains("Lab Technologies SA/Parallels/Windows 11.pvm/harddisk.hdd/harddisk"), "{line}");
     }
 
     #[test]

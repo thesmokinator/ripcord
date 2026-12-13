@@ -108,7 +108,7 @@ Files are processed **one at a time**, never all staged first (Photos is the exc
 4. Changed/new files are stored — age-encrypted and/or uploaded — with live per-file progress. Large encrypted files are encrypted as a stream directly into multipart parts (no full-size staging copy on disk); smaller encrypted files use a temporary staging file that is always deleted afterwards.
 5. Outcomes are appended to the run manifest every 50 items (crash-safe for `--resume`); state is saved at the end.
 
-Progress goes to stderr: a width-aware spinner with counters on a terminal (including a live count during the pre-check), periodic status lines otherwise. Item errors are reported immediately (persistent line above the spinner) *and* in the final report.
+Progress goes to stderr: a width-aware spinner with counters on a terminal (including live pre-check counts and per-file download/encryption/upload progress with rate and ETA when the file size is known), periodic status lines otherwise. Item errors are reported immediately (persistent line above the spinner) *and* in the final report.
 
 ## Modes
 

@@ -490,8 +490,14 @@ pub fn run_plan(
                     // stalls fail fast inside `materialize`.
                     if file.materialize {
                         let rel_for_progress = file.rel.clone();
-                        let mut on_wait = |_p: &Path, bytes: u64| {
-                            progress.waiting(&rel_for_progress, Some(bytes));
+                        let mut on_wait = |_p: &Path, bytes: u64, expected: Option<u64>| {
+                            let hinted = expected.or_else(|| {
+                                prev_records
+                                    .get(&rel_for_progress)
+                                    .map(|r| r.size)
+                                    .filter(|s| *s > 0)
+                            });
+                            progress.waiting(&rel_for_progress, bytes, hinted);
                         };
                         let mat = crate::source::materialize(
                             &file.local_path,
