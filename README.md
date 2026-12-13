@@ -148,8 +148,10 @@ Safety rules:
 Files that exist only as placeholders (`name.ext.icloud`) or as evicted items are downloaded by ripcord itself:
 
 - At plan start, ripcord requests a recursive download of the iCloud Drive root, so the file-provider daemon fetches in parallel while the backup proceeds.
-- Per file, it asks `NSFileManager` to materialize the item (checking every error), with a checked `brctl download` retry on the parent folder when nothing progresses.
+- Unchanged files are detected from placeholder metadata (logical size + modification date, read from Foundation resource values or the legacy `.icloud` placeholder plist) and skipped **without downloading**; only new or changed files are materialized.
+- Per file, it asks `NSFileManager` to materialize the item (checking every error), with a checked `brctl download` retry on the parent folder when nothing progresses. The progress line shows the file currently downloading, bytes materialized so far, and the expected total when known.
 - If nothing changes for 60 seconds (placeholder present, size and status unchanged) after both attempts, the file fails fast with a clear error — no blind wait for the per-file timeout (`download_timeout_secs`, default 300 s; settable per plan or in `[settings]`).
+- With `evict_after_copy = true` on a plan, the local iCloud copy is evicted (`brctl evict`) after a successful upload to reclaim disk; later runs still skip unchanged evicted files via placeholder metadata.
 
 Any failure becomes an `error` manifest record, is shown immediately, and is summarized in the final report; the run continues with the remaining files.
 
