@@ -265,6 +265,17 @@ fn render(inner: &Inner, tty: bool) -> String {
             inner.verify_workers,
             elapsed
         )
+    } else if inner.phase == "restoring" {
+        format!(
+            "[{}] restoring: {}/{} restored_bytes={} errors={} elapsed={}{}",
+            inner.plan,
+            inner.done,
+            total,
+            inner.bytes_copied,
+            inner.errors,
+            elapsed,
+            tail
+        )
     } else {
         format!(
             "[{}] {} {}: {}/{} downloaded={} copied_bytes={} errors={} elapsed={}{}",
@@ -390,14 +401,15 @@ impl Progress {
         self.inner.lock().unwrap().verify_counter.clone()
     }
 
-    /// Marks the start of a source: resets per-source counters and, for
-    /// non-TTY output, emits an initial status line.
-    pub fn enumerating(&mut self, source: &str, total: Option<usize>) {
+    /// Resets the shared counters for a new phase/source and, for
+    /// non-TTY output, emits an initial status line so the user sees
+    /// what is about to happen before any item is processed.
+    fn begin_phase(&mut self, phase: &str, source: &str, total: Option<usize>) {
         if self.quiet {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        inner.phase = "enumerating".to_string();
+        inner.phase = phase.to_string();
         inner.source = source.to_string();
         inner.total = total;
         inner.done = 0;
@@ -406,6 +418,10 @@ impl Progress {
         inner.errors = 0;
         inner.current = String::new();
         inner.note = String::new();
+        inner.file_size = None;
+        inner.file_done.store(0, std::sync::atomic::Ordering::Relaxed);
+        inner.file_started_at = None;
+        inner.file_direction = "↑";
         inner.verify_total = 0;
         inner.verify_workers = 0;
         inner.verify_counter.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -415,16 +431,33 @@ impl Progress {
         }
     }
 
+    /// Marks the start of a source: resets per-source counters and, for
+    /// non-TTY output, emits an initial status line.
+    pub fn enumerating(&mut self, source: &str, total: Option<usize>) {
+        self.begin_phase("enumerating", source, total);
+    }
+
+    /// Marks the start of a restore: the phase stays `restoring` for
+    /// the whole operation (unlike `enumerating`, which transitions to
+    /// `backing up` on the first item), and `source` is the literal
+    /// label the TTY line shows (`[plan] restoring 12/498 ...`).
+    pub fn restoring_start(&mut self, total: usize) {
+        self.begin_phase("restoring", "restoring", Some(total));
+    }
+
     /// Records one processed item and (off-TTY) emits a status line
-    /// every 100 items or 10 seconds.
+    /// every 100 items, every 10 seconds, and on the final item.
     pub fn item(&mut self, rel: &str, downloaded: bool, copied_bytes: u64, is_error: bool) {
         if self.quiet {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         bump(&mut inner, rel, downloaded, copied_bytes, is_error);
+        let is_final = inner.total == Some(inner.done) && inner.done > 0;
         if !self.tty
-            && (inner.done % 100 == 0 || inner.last_line_emit.elapsed() >= Duration::from_secs(10))
+            && (is_final
+                || inner.done % 100 == 0
+                || inner.last_line_emit.elapsed() >= Duration::from_secs(10))
         {
             eprintln!("{}", render(&inner, false));
             inner.last_line_emit = Instant::now();
@@ -469,13 +502,24 @@ impl Progress {
     /// size is known (`size > 0`), a live `↑ done/total · rate · ETA`
     /// segment driven by [`Progress::file_progress`].
     pub fn file_started(&mut self, rel: &str, size: u64) {
+        self.file_started_dir(rel, size, "↑");
+    }
+
+    /// Like [`Progress::file_started`] for a download/restore: the
+    /// live segment points down (`↓ done/total · rate · ETA`) and is
+    /// driven by the counter behind [`Progress::file_progress_handle`].
+    pub fn download_started(&mut self, rel: &str, size: u64) {
+        self.file_started_dir(rel, size, "↓");
+    }
+
+    fn file_started_dir(&mut self, rel: &str, size: u64, direction: &'static str) {
         if self.quiet {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         inner.current = rel.to_string();
         inner.note = String::new();
-        inner.file_direction = "↑";
+        inner.file_direction = direction;
         if size > 0 {
             inner.file_size = Some(size);
             inner.file_done.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -691,6 +735,44 @@ mod tests {
         inner.current = format!("Files/{}", "a".repeat(300));
         let line = render(&inner, true);
         assert!(line.chars().count() <= 199, "len={} line={line}", line.chars().count());
+    }
+
+    #[test]
+    fn render_restoring_plain_uses_restored_bytes_label() {
+        let mut inner = sample_inner();
+        inner.phase = "restoring".to_string();
+        inner.source = "restoring".to_string();
+        inner.total = Some(495);
+        inner.done = 12;
+        let plain = render(&inner, false);
+        assert!(plain.contains("[drive-b2] restoring: 12/495"), "{plain}");
+        assert!(plain.contains("restored_bytes=812000000"), "{plain}");
+        assert!(!plain.contains("copied_bytes"), "{plain}");
+        assert!(!plain.contains("backing up"), "{plain}");
+        let tty_line = render(&inner, true);
+        assert!(tty_line.contains("[drive-b2] restoring 12/495"), "{tty_line}");
+    }
+
+    #[test]
+    fn restoring_start_keeps_phase_and_download_started_points_down() {
+        let mut p = Progress::new("drive-b2", false);
+        p.restoring_start(10);
+        p.item("Files/a", false, 5, false);
+        {
+            let inner = p.inner.lock().unwrap();
+            assert_eq!(inner.phase, "restoring");
+            assert_eq!(inner.source, "restoring");
+            assert_eq!(inner.done, 1);
+            assert_eq!(inner.bytes_copied, 5);
+        }
+        p.download_started("Files/big.bin", 100);
+        {
+            let inner = p.inner.lock().unwrap();
+            assert_eq!(inner.file_direction, "↓");
+            assert_eq!(inner.file_size, Some(100));
+            assert_eq!(inner.current, "Files/big.bin");
+        }
+        p.finish();
     }
 
     #[test]

@@ -114,6 +114,24 @@ pub trait Store {
     fn get_bytes(&self, rel: &str) -> Result<Option<Vec<u8>>>;
     /// Downloads an object to a local file (streaming).
     fn download_to(&self, rel: &str, dest: &Path) -> Result<()>;
+    /// Downloads an object reporting cumulative downloaded bytes
+    /// through `progress` as chunks arrive (live per-file progress
+    /// for restores). Default: plain `download_to`, then a single
+    /// final progress call with the resulting file size.
+    fn download_to_progress(
+        &self,
+        rel: &str,
+        dest: &Path,
+        progress: Option<ProgressHandle>,
+    ) -> Result<()> {
+        self.download_to(rel, dest)?;
+        if let Some(cb) = progress {
+            if let Ok(m) = std::fs::metadata(dest) {
+                cb(m.len());
+            }
+        }
+        Ok(())
+    }
     /// Deletes an object (missing objects are not an error).
     fn delete(&self, rel: &str) -> Result<()>;
     /// Copies an object within the destination. Folder stores prefer a
@@ -121,27 +139,42 @@ pub trait Store {
     fn copy(&self, src_rel: &str, dst_rel: &str) -> Result<()>;
     /// Lists destination-relative file keys under a prefix.
     fn list(&self, rel_prefix: &str) -> Result<Vec<String>>;
-    /// Returns the subset of `keys` that exists at the destination.
-    /// Default: sequential `head_size`. Object stores override with a
-    /// parallel pool — existence checks are read-only and latency-bound,
-    /// so this hides round-trip time without changing semantics.
+    /// Probes `keys`, returning per-key `head_size` results. Default:
+    /// sequential `head_size`. Object stores override with a parallel
+    /// pool — existence checks are read-only and latency-bound, so
+    /// this hides round-trip time without changing semantics.
     /// `counter`, when given, is incremented once per checked key
     /// (found or not) for live progress display.
-    fn head_many(
+    fn head_many_detailed(
         &self,
         keys: &[String],
         _workers: usize,
         counter: Option<&std::sync::atomic::AtomicUsize>,
-    ) -> std::collections::HashSet<String> {
+    ) -> std::collections::HashMap<String, Result<Option<u64>>> {
         keys.iter()
-            .filter(|k| {
-                let exists = self.head_size(k).ok().flatten().is_some();
+            .map(|k| {
+                let result = self.head_size(k);
                 if let Some(c) = counter {
                     c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                exists
+                (k.clone(), result)
             })
-            .cloned()
+            .collect()
+    }
+    /// Returns the subset of `keys` that exists at the destination.
+    /// Default: `head_many_detailed`, treating probe errors as
+    /// absent (the backup pre-check only needs existence; a failed
+    /// probe simply falls back to copying the object).
+    fn head_many(
+        &self,
+        keys: &[String],
+        workers: usize,
+        counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> std::collections::HashSet<String> {
+        self.head_many_detailed(keys, workers, counter)
+            .into_iter()
+            .filter(|(_, r)| matches!(r, Ok(Some(_))))
+            .map(|(k, _)| k)
             .collect()
     }
     /// Whether this store is a mounted folder (hard-link capable).
@@ -299,6 +332,40 @@ impl Store for FolderStore {
         Ok(())
     }
 
+    fn download_to_progress(
+        &self,
+        rel: &str,
+        dest: &Path,
+        progress: Option<ProgressHandle>,
+    ) -> Result<()> {
+        use std::io::{Read, Write};
+        let src = self.path(rel)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut input = File::open(&src)
+            .with_context(|| format!("cannot open {} -> {}", src.display(), dest.display()))?;
+        let mut out = File::create(dest)
+            .with_context(|| format!("cannot create {}", dest.display()))?;
+        let mut buf = [0u8; 256 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = input
+                .read(&mut buf)
+                .with_context(|| format!("cannot copy {} -> {}", src.display(), dest.display()))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .with_context(|| format!("cannot copy {} -> {}", src.display(), dest.display()))?;
+            total += n as u64;
+            if let Some(cb) = &progress {
+                cb(total);
+            }
+        }
+        Ok(())
+    }
+
     fn delete(&self, rel: &str) -> Result<()> {
         let p = self.path(rel)?;
         if p.exists() {
@@ -441,6 +508,14 @@ impl Store for S3Store {
     fn download_to(&self, rel: &str, dest: &Path) -> Result<()> {
         self.client.get_to_file(rel, dest)
     }
+    fn download_to_progress(
+        &self,
+        rel: &str,
+        dest: &Path,
+        progress: Option<ProgressHandle>,
+    ) -> Result<()> {
+        self.client.get_to_file_progress(rel, dest, progress)
+    }
     fn delete(&self, rel: &str) -> Result<()> {
         self.client.delete(rel)
     }
@@ -451,12 +526,12 @@ impl Store for S3Store {
         self.client.list_keys(rel_prefix)
     }
 
-    fn head_many(
+    fn head_many_detailed(
         &self,
         keys: &[String],
         workers: usize,
         counter: Option<&std::sync::atomic::AtomicUsize>,
-    ) -> std::collections::HashSet<String> {
+    ) -> std::collections::HashMap<String, Result<Option<u64>>> {
         let tick = |counter: Option<&std::sync::atomic::AtomicUsize>| {
             if let Some(c) = counter {
                 c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -466,25 +541,24 @@ impl Store for S3Store {
         if keys.len() <= 1 || workers == 1 {
             return keys
                 .iter()
-                .filter(|k| {
-                    let exists = self.client.head_size(k).ok().flatten().is_some();
+                .map(|k| {
+                    let result = self.client.head_size(k);
                     tick(counter);
-                    exists
+                    (k.clone(), result)
                 })
-                .cloned()
                 .collect();
         }
         let chunk = keys.len().div_ceil(workers);
         std::thread::scope(|scope| {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let (tx, rx) =
+                std::sync::mpsc::channel::<(String, Result<Option<u64>>)>();
             for part in keys.chunks(chunk) {
                 let tx = tx.clone();
                 let client = &self.client;
                 scope.spawn(move || {
                     for key in part {
-                        if client.head_size(key).ok().flatten().is_some() {
-                            let _ = tx.send(key.clone());
-                        }
+                        let result = client.head_size(key);
+                        let _ = tx.send((key.clone(), result));
                         tick(counter);
                     }
                 });
@@ -541,6 +615,37 @@ mod tests {
         assert!(safe_join(root, "a/../../evil").is_err());
         assert!(ensure_safe_rel("/absolute/path").is_err());
         assert!(ensure_safe_rel("a/b").is_ok());
+    }
+
+    #[test]
+    fn folder_download_to_progress_reports_cumulative_bytes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        let root = tempdir("dlprogress");
+        let store = FolderStore::new(root.clone()).unwrap();
+        let payload: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        store.put_bytes("big.bin", &payload).unwrap();
+        let dest = root.join("out/big-copy.bin");
+        let seen = Arc::new(AtomicU64::new(0));
+        let seen2 = Arc::clone(&seen);
+        let cb: ProgressHandle =
+            Arc::new(move |done: u64| seen2.store(done, AtomicOrdering::Relaxed));
+        store.download_to_progress("big.bin", &dest, Some(cb)).unwrap();
+        assert_eq!(seen.load(AtomicOrdering::Relaxed), payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[test]
+    fn folder_head_many_detailed_preserves_present_and_missing() {
+        let root = tempdir("headdetailed");
+        let store = FolderStore::new(root.clone()).unwrap();
+        store.put_bytes("a.txt", b"a").unwrap();
+        let keys = vec!["a.txt".to_string(), "missing.txt".to_string()];
+        let counter = AtomicUsize::new(0);
+        let results = store.head_many_detailed(&keys, 4, Some(&counter));
+        assert!(matches!(results.get("a.txt"), Some(Ok(Some(1)))));
+        assert!(matches!(results.get("missing.txt"), Some(Ok(None))));
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 
     #[test]

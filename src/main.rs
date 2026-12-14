@@ -286,7 +286,7 @@ fn real_main() -> Result<std::process::ExitCode> {
         Command::Verify { plan, run } => {
             let (cfg, _) = load_cfg(&cli)?;
             let p = cfg.plan(plan).with_context(|| format!("unknown plan '{plan}'"))?;
-            let problems = run::verify_plan(&cfg, p, run.as_deref())?;
+            let problems = run::verify_plan(&cfg, p, run.as_deref(), cli.quiet)?;
             if cli.json {
                 println!(
                     "{}",
@@ -319,7 +319,14 @@ fn real_main() -> Result<std::process::ExitCode> {
             let passphrase = passphrase_env.as_ref().and_then(|var| std::env::var(var).ok());
             let mut results = Vec::new();
             for p in &plans {
-                let count = run::restore_plan(&cfg, p, out, run.as_deref(), passphrase.as_deref())?;
+                let count = run::restore_plan(
+                    &cfg,
+                    p,
+                    out,
+                    run.as_deref(),
+                    passphrase.as_deref(),
+                    cli.quiet,
+                )?;
                 results.push(serde_json::json!({
                     "plan": p.name, "out": out.display().to_string(), "files": count
                 }));

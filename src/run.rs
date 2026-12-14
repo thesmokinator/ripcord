@@ -1036,17 +1036,43 @@ fn finish_unchanged(
     }
 }
 
-/// Restores one run (default: the plan's last run) into `out_dir`.
+/// Restores one run (default: the plan's last run) into `out_dir`,
+/// reporting progress on stderr unless `quiet` (spinner with
+/// `restoring done/total`, the current file and its live
+/// downloaded/decrypted bytes on a terminal; periodic lines when
+/// redirected). Progress always stays off stdout.
 pub fn restore_plan(
     cfg: &Config,
     plan: &Plan,
     out_dir: &Path,
     run_id: Option<&str>,
     passphrase: Option<&str>,
+    quiet: bool,
+) -> Result<usize> {
+    let mut progress = crate::progress::Progress::new(&plan.name, quiet);
+    let result = restore_plan_inner(cfg, plan, out_dir, run_id, passphrase, &mut progress);
+    progress.finish();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_plan_inner(
+    cfg: &Config,
+    plan: &Plan,
+    out_dir: &Path,
+    run_id: Option<&str>,
+    passphrase: Option<&str>,
+    progress: &mut crate::progress::Progress,
 ) -> Result<usize> {
     let dest = cfg
         .destination(&plan.destination)
         .context("unknown destination")?;
+    progress.info_line(&format!(
+        "[{}] loading manifest for run {} from {} ...",
+        plan.name,
+        run_id.unwrap_or("latest"),
+        dest.id()
+    ));
     let store = open_store(dest)?;
     let state = load_state(store.as_ref())?;
     let ps = state.plans.get(&plan.name).context("plan has never run at this destination")?;
@@ -1061,11 +1087,32 @@ pub fn restore_plan(
     let records = load_manifest(store.as_ref(), &run_id, plan.mode, plan.encrypt, pass.as_deref())?
         .with_context(|| format!("manifest of run {run_id} not found"))?;
     let root = run_root(plan.mode, &run_id);
+    let files = records.iter().filter(|r| r.status != Status::Error).count();
+    let total_bytes: u64 = records
+        .iter()
+        .filter(|r| r.status != Status::Error)
+        .map(|r| r.size)
+        .sum();
+    progress.info_line(&format!(
+        "[{}] restoring run {} into {}: {} file(s), {} from {} ...",
+        plan.name,
+        run_id,
+        out_dir.display(),
+        files,
+        crate::progress::human_bytes(total_bytes),
+        dest.id()
+    ));
+    progress.restoring_start(records.len());
     let stage = staging_dir()?;
     let mut count = 0usize;
+    let mut restored_bytes: u64 = 0;
     for rec in &records {
         if rec.status == Status::Error {
-            eprintln!("[restore] skipping error entry {}", rec.rel);
+            progress.error(
+                &rec.rel,
+                false,
+                "skipping error entry recorded in the manifest",
+            );
             continue;
         }
         let src_key = match &rec.ref_key {
@@ -1081,36 +1128,96 @@ pub fn restore_plan(
             rec.rel.clone()
         };
         let out_path = out_dir.join(&rel_out);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if plan.encrypt {
-            let tmp = stage.join(&rec.name);
-            store.download_to(&src_key, &tmp)?;
-            crate::encrypt::decrypt_file(pass.as_deref().unwrap(), &tmp, &out_path)
+        let outcome = (|| -> Result<()> {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if plan.encrypt {
+                let tmp = stage.join(&rec.name);
+                progress.download_started(&rel_out, rec.size);
+                let handle = progress.file_progress_handle();
+                store.download_to_progress(&src_key, &tmp, Some(handle.clone()))?;
+                // Restart the per-file segment for the decrypt stage:
+                // downloaded ciphertext is replaced by plaintext bytes.
+                progress.download_started(&rel_out, rec.size);
+                crate::encrypt::decrypt_file_progress(
+                    pass.as_deref().unwrap(),
+                    &tmp,
+                    &out_path,
+                    Some(handle),
+                )
                 .with_context(|| format!("decrypting {}", rec.rel))?;
-            let _ = std::fs::remove_file(&tmp);
-        } else {
-            store.download_to(&src_key, &out_path)?;
+                let _ = std::fs::remove_file(&tmp);
+            } else {
+                progress.download_started(&rel_out, rec.size);
+                store.download_to_progress(
+                    &src_key,
+                    &out_path,
+                    Some(progress.file_progress_handle()),
+                )?;
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                count += 1;
+                restored_bytes += rec.size;
+                progress.item(&rel_out, false, rec.size, false);
+            }
+            Err(e) => {
+                progress.error(&rel_out, false, &format!("{e:#}"));
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(e.context(format!("restoring {}", rec.rel)));
+            }
         }
-        count += 1;
     }
     let _ = std::fs::remove_dir_all(&stage);
+    progress.info_line(&format!(
+        "[{}] restored {}/{} file(s) ({}) into {}",
+        plan.name,
+        count,
+        files,
+        crate::progress::human_bytes(restored_bytes),
+        out_dir.display()
+    ));
     crate::log::info(
         "restore_done",
-        serde_json::json!({"plan": plan.name, "run_id": run_id, "files": count}),
+        serde_json::json!({"plan": plan.name, "run_id": run_id, "files": count, "bytes": restored_bytes}),
     );
     Ok(count)
 }
 
-/// Verifies one run's manifest against the destination (existence and,
-/// for plain plans, exact size). Returns a list of problems.
+/// Verifies one run's manifest against the destination (existence of
+/// every referenced object). Returns a list of problems. Object
+/// existence is checked in parallel (`head_many`, the same pool the
+/// backup pre-check uses) while progress is reported on stderr
+/// unless `quiet`: a spinner with a live `verifying done/total`
+/// counter on a terminal, periodic lines when redirected.
 pub fn verify_plan(
     cfg: &Config,
     plan: &Plan,
     run_id: Option<&str>,
+    quiet: bool,
+) -> Result<Vec<String>> {
+    let mut progress = crate::progress::Progress::new(&plan.name, quiet);
+    let result = verify_plan_inner(cfg, plan, run_id, &mut progress);
+    progress.finish();
+    result
+}
+
+fn verify_plan_inner(
+    cfg: &Config,
+    plan: &Plan,
+    run_id: Option<&str>,
+    progress: &mut crate::progress::Progress,
 ) -> Result<Vec<String>> {
     let dest = cfg.destination(&plan.destination).context("unknown destination")?;
+    progress.info_line(&format!(
+        "[{}] loading manifest for run {} from {} ...",
+        plan.name,
+        run_id.unwrap_or("latest"),
+        dest.id()
+    ));
     let store = open_store(dest)?;
     let state = load_state(store.as_ref())?;
     let ps = state.plans.get(&plan.name).context("plan has never run at this destination")?;
@@ -1120,7 +1227,13 @@ pub fn verify_plan(
     let records = load_manifest(store.as_ref(), &run_id_owned, plan.mode, plan.encrypt, passphrase.as_deref())?
         .with_context(|| format!("manifest of run {run_id_owned} not found"))?;
     let root = run_root(plan.mode, &run_id_owned);
-    let mut problems = Vec::new();
+    // (rel, object key) per manifest entry, plus the distinct keys to
+    // probe in parallel (snapshot reuse can reference one object from
+    // several entries; probing it once is enough).
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut unique_keys: Vec<String> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut total_bytes: u64 = 0;
     for rec in &records {
         if rec.status == Status::Error {
             continue;
@@ -1129,15 +1242,45 @@ pub fn verify_plan(
             Some(_) => rec.ref_key.clone().unwrap(),
             None => object_key(&root, &rec.name, plan.encrypt),
         };
-        match store.head_size(&key) {
-            Ok(Some(_size)) => {}
-            Ok(None) => problems.push(format!("missing object for {} ({key})", rec.rel)),
-            Err(e) => problems.push(format!("cannot stat {} ({key}): {e:#}", rec.rel)),
+        if seen_keys.insert(key.clone()) {
+            unique_keys.push(key.clone());
         }
+        total_bytes += rec.size;
+        entries.push((rec.rel.clone(), key));
     }
+    progress.info_line(&format!(
+        "[{}] verifying run {}: {} object(s) ({} unique keys, {} in manifest) at {} ...",
+        plan.name,
+        run_id_owned,
+        entries.len(),
+        unique_keys.len(),
+        crate::progress::human_bytes(total_bytes),
+        dest.id()
+    ));
+    let workers = head_workers();
+    progress.verifying_start(unique_keys.len(), workers);
+    let counter = progress.verify_counter();
+    let results = store.head_many_detailed(&unique_keys, workers, Some(&counter));
+    let checked = counter.load(std::sync::atomic::Ordering::Relaxed);
+    let problems: Vec<String> = entries
+        .iter()
+        .filter_map(|(rel, key)| match results.get(key) {
+            Some(Ok(Some(_))) => None,
+            Some(Err(e)) => Some(format!("cannot stat {rel} ({key}): {e:#}")),
+            _ => Some(format!("missing object for {rel} ({key})")),
+        })
+        .collect();
+    progress.info_line(&format!(
+        "[{}] verified {}/{} object(s) for run {}: {} problem(s)",
+        plan.name,
+        checked,
+        unique_keys.len(),
+        run_id_owned,
+        problems.len()
+    ));
     crate::log::info(
         "verify_done",
-        serde_json::json!({"plan": plan.name, "run_id": run_id_owned, "problems": problems.len()}),
+        serde_json::json!({"plan": plan.name, "run_id": run_id_owned, "checked": checked, "problems": problems.len()}),
     );
     Ok(problems)
 }

@@ -1019,12 +1019,38 @@ impl S3Client {
 
     /// Downloads an object to a local file (streaming).
     pub fn get_to_file(&self, rel_key: &str, dest: &Path) -> Result<()> {
+        self.get_to_file_progress(rel_key, dest, None)
+    }
+
+    /// Downloads an object to a local file, reporting cumulative
+    /// downloaded bytes through `progress` as chunks arrive (live
+    /// per-file restore progress).
+    pub fn get_to_file_progress(
+        &self,
+        rel_key: &str,
+        dest: &Path,
+        progress: Option<crate::dest::ProgressHandle>,
+    ) -> Result<()> {
+        use std::io::Write;
         let key = self.key_for(rel_key);
         let resp = self.request("GET", &key, &[], &[], &sha256_hex(b""), None, None)?;
         let mut reader = resp.into_reader();
         let mut out = std::fs::File::create(dest)
             .with_context(|| format!("cannot create {}", dest.display()))?;
-        std::io::copy(&mut reader, &mut out).context("S3 download failed")?;
+        let mut buf = [0u8; 256 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf).context("S3 download failed")?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .with_context(|| format!("cannot write {}", dest.display()))?;
+            total += n as u64;
+            if let Some(cb) = &progress {
+                cb(total);
+            }
+        }
         Ok(())
     }
 

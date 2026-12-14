@@ -69,11 +69,11 @@ fn incremental_run_skip_and_update() {
     assert_eq!(r3.skipped, 1);
     assert_eq!(std::fs::read_to_string(dest.join("docs/a.txt")).unwrap(), "hello changed, longer");
 
-    assert!(verify_plan(&cfg, &plan, None).unwrap().is_empty());
+    assert!(verify_plan(&cfg, &plan, None, true).unwrap().is_empty());
 
     // Restore reproduces the tree.
     let out = root.join("out");
-    let n = restore_plan(&cfg, &plan, &out, None, None).unwrap();
+    let n = restore_plan(&cfg, &plan, &out, None, None, true).unwrap();
     assert_eq!(n, 2);
     assert_eq!(std::fs::read_to_string(out.join("docs/sub/b.txt")).unwrap(), "world!!");
 }
@@ -173,7 +173,7 @@ fn encrypted_run_hides_names_and_restores() {
 
     // Restore with the passphrase reproduces name and content.
     let out = root.join("out");
-    let n = restore_plan(&cfg, &plan, &out, None, Some("test-passphrase-123")).unwrap();
+    let n = restore_plan(&cfg, &plan, &out, None, Some("test-passphrase-123"), true).unwrap();
     assert_eq!(n, 1);
     assert_eq!(
         std::fs::read_to_string(out.join("docs/secret-plan.pdf")).unwrap(),
@@ -223,7 +223,7 @@ fn prune_removes_old_snapshots_and_keeps_latest_restorable() {
     }
 
     let out = root.join("out");
-    let n = restore_plan(&cfg, &plan, &out, None, None).unwrap();
+    let n = restore_plan(&cfg, &plan, &out, None, None, true).unwrap();
     assert_eq!(n, 2);
     assert_eq!(std::fs::read_to_string(out.join("docs/stable.bin")).unwrap(), "stable-content");
     assert_eq!(

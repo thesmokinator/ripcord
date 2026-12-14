@@ -87,6 +87,19 @@ pub fn encrypt_streaming<W: Write>(
 
 /// Decrypts an age file at `src` to `dst` using the passphrase.
 pub fn decrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
+    decrypt_file_progress(passphrase, src, dst, None)
+}
+
+/// Decrypts an age file at `src` to `dst`, reporting cumulative
+/// plaintext bytes written through `on_progress` as chunks are
+/// produced (live per-file restore progress for encrypted objects).
+pub fn decrypt_file_progress(
+    passphrase: &str,
+    src: &Path,
+    dst: &Path,
+    on_progress: Option<crate::dest::ProgressHandle>,
+) -> Result<()> {
+    use std::io::{Read, Write};
     let mut input = std::fs::File::open(src)
         .with_context(|| format!("cannot open {} for decryption", src.display()))?;
     let mut ciphertext = Vec::new();
@@ -99,7 +112,21 @@ pub fn decrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
         .context("age decryption failed (wrong passphrase?)")?;
     let mut output = std::fs::File::create(dst)
         .with_context(|| format!("cannot create {}", dst.display()))?;
-    std::io::copy(&mut reader, &mut output).context("age decryption failed")?;
+    let mut buf = [0u8; 256 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).context("age decryption failed")?;
+        if n == 0 {
+            break;
+        }
+        output
+            .write_all(&buf[..n])
+            .context("age decryption failed")?;
+        total += n as u64;
+        if let Some(cb) = &on_progress {
+            cb(total);
+        }
+    }
     Ok(())
 }
 
@@ -303,6 +330,26 @@ mod tests {
         encrypt_file("correct horse battery staple", &src, &enc).unwrap();
         decrypt_file("correct horse battery staple", &enc, &dec).unwrap();
         assert_eq!(std::fs::read(&dec).unwrap(), b"hello ripcord");
+    }
+
+    #[test]
+    fn decrypt_file_progress_reports_plaintext_bytes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile_dir();
+        let src = dir.join("dec-progress-plain.bin");
+        let enc = dir.join("dec-progress-enc.age");
+        let dec = dir.join("dec-progress-dec.bin");
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+        encrypt_file("pw-dec-progress", &src, &enc).unwrap();
+        let seen = Arc::new(AtomicU64::new(0));
+        let seen2 = Arc::clone(&seen);
+        let cb: crate::dest::ProgressHandle =
+            Arc::new(move |done: u64| seen2.store(done, Ordering::Relaxed));
+        decrypt_file_progress("pw-dec-progress", &enc, &dec, Some(cb)).unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), payload.len() as u64);
+        assert_eq!(std::fs::read(&dec).unwrap(), payload);
     }
 
     #[test]

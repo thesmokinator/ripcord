@@ -132,6 +132,118 @@ fn cli_full_folder_workflow() {
 }
 
 #[test]
+fn cli_verify_and_restore_report_progress_on_stderr() {
+    let root = tempdir("progress");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(&src.join("b.txt"), "beta!");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"snap\"\ndestination = \"d\"\nmode = \"snapshot\"\nencrypt = false\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+
+    let out = run(&["--config", cfg.to_str().unwrap(), "run", "--plan", "snap"]);
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    // verify must tell the user what it is doing on stderr (progress
+    // stays off stdout), including the total and the completed count.
+    let out = run(&["--config", cfg.to_str().unwrap(), "verify", "--plan", "snap"]);
+    assert!(out.status.success(), "verify failed: {}", stderr(&out));
+    assert!(stdout(&out).contains("OK"), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("verifying"), "verify stderr lacks progress: {err}");
+    assert!(err.contains("[snap]"), "verify stderr lacks plan label: {err}");
+    assert!(err.contains("2/2"), "verify stderr lacks completed count: {err}");
+
+    // --quiet suppresses verify progress but keeps the result on stdout.
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--quiet",
+        "verify",
+        "--plan",
+        "snap",
+    ]);
+    assert!(out.status.success(), "quiet verify failed: {}", stderr(&out));
+    assert!(stdout(&out).contains("OK"), "{}", stdout(&out));
+    assert!(
+        !stderr(&out).contains("verifying"),
+        "quiet verify still reported progress: {}",
+        stderr(&out)
+    );
+
+    // restore must likewise report progress on stderr.
+    let restored = root.join("restored");
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "restore",
+        "--plan",
+        "snap",
+        "--out",
+        restored.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "restore failed: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("restoring"), "restore stderr lacks progress: {err}");
+    assert!(err.contains("[snap]"), "restore stderr lacks plan label: {err}");
+    assert!(err.contains("2/2"), "restore stderr lacks completed count: {err}");
+    assert_eq!(std::fs::read_to_string(restored.join("docs/a.txt")).unwrap(), "alpha");
+    assert_eq!(std::fs::read_to_string(restored.join("docs/b.txt")).unwrap(), "beta!");
+
+    // --quiet suppresses restore progress too.
+    let restored_quiet = root.join("restored-quiet");
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--quiet",
+        "restore",
+        "--plan",
+        "snap",
+        "--out",
+        restored_quiet.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "quiet restore failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("restored 2 file(s)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        !stderr(&out).contains("restoring"),
+        "quiet restore still reported progress: {}",
+        stderr(&out)
+    );
+
+    // A missing object is still reported as a problem (exit 2), and
+    // the progress line is still emitted while checking.
+    let run_dir = std::fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_dir() && p.file_name().map(|n| n != ".ripcord").unwrap_or(false))
+        .expect("snapshot run dir");
+    std::fs::remove_file(run_dir.join("docs/a.txt")).unwrap();
+    let out = run(&["--config", cfg.to_str().unwrap(), "verify", "--plan", "snap"]);
+    assert!(!out.status.success(), "verify must fail on a missing object");
+    assert!(stdout(&out).contains("PROBLEM"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("missing object"), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("verifying"),
+        "verify of damaged backup lacks progress: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn cli_init_writes_sample_config() {
     let root = tempdir("init");
     let cfg = root.join("nested/config.toml");
