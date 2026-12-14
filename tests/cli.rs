@@ -314,6 +314,73 @@ fn cli_verify_deep_detects_corruption() {
 }
 
 #[test]
+fn cli_restore_check_detects_corruption() {
+    let root = tempdir("restorecheck");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(&src.join("b.txt"), "beta!");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"snap\"\ndestination = \"d\"\nmode = \"snapshot\"\nencrypt = false\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+    let out = run(&["--config", cfg.to_str().unwrap(), "run", "--plan", "snap"]);
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    // Restore with --check on the intact backup passes.
+    let restored = root.join("restored");
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "restore",
+        "--plan",
+        "snap",
+        "--out",
+        restored.to_str().unwrap(),
+        "--check",
+    ]);
+    assert!(out.status.success(), "restore --check failed: {}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(restored.join("docs/a.txt")).unwrap(), "alpha");
+    assert!(
+        stderr(&out).contains("restoring"),
+        "restore --check lacks progress: {}",
+        stderr(&out)
+    );
+
+    // Corrupt one stored object, then restore --check must fail and
+    // report the hash mismatch on stderr.
+    let run_dir = std::fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_dir() && p.file_name().map(|n| n != ".ripcord").unwrap_or(false))
+        .expect("snapshot run dir");
+    write(&run_dir.join("docs/b.txt"), "zeta!");
+    let restored2 = root.join("restored2");
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "restore",
+        "--plan",
+        "snap",
+        "--out",
+        restored2.to_str().unwrap(),
+        "--check",
+    ]);
+    assert!(!out.status.success(), "restore --check must fail on corruption");
+    let err = stderr(&out);
+    assert!(err.contains("hash mismatch"), "restore --check lacks mismatch report: {err}");
+    assert!(err.contains("docs/b.txt"), "restore --check lacks file name: {err}");
+}
+
+#[test]
 fn cli_init_writes_sample_config() {
     let root = tempdir("init");
     let cfg = root.join("nested/config.toml");

@@ -1040,7 +1040,10 @@ fn finish_unchanged(
 /// reporting progress on stderr unless `quiet` (spinner with
 /// `restoring done/total`, the current file and its live
 /// downloaded/decrypted bytes on a terminal; periodic lines when
-/// redirected). Progress always stays off stdout.
+/// redirected). Progress always stays off stdout. With `check`, each
+/// restored file is hashed after writing and compared with the
+/// manifest SHA-256; any mismatch (or unhashable file) is reported
+/// per file and fails the restore after the loop.
 pub fn restore_plan(
     cfg: &Config,
     plan: &Plan,
@@ -1048,9 +1051,10 @@ pub fn restore_plan(
     run_id: Option<&str>,
     passphrase: Option<&str>,
     quiet: bool,
+    check: bool,
 ) -> Result<usize> {
     let mut progress = crate::progress::Progress::new(&plan.name, quiet);
-    let result = restore_plan_inner(cfg, plan, out_dir, run_id, passphrase, &mut progress);
+    let result = restore_plan_inner(cfg, plan, out_dir, run_id, passphrase, check, &mut progress);
     progress.finish();
     result
 }
@@ -1062,6 +1066,7 @@ fn restore_plan_inner(
     out_dir: &Path,
     run_id: Option<&str>,
     passphrase: Option<&str>,
+    check: bool,
     progress: &mut crate::progress::Progress,
 ) -> Result<usize> {
     let dest = cfg
@@ -1106,6 +1111,7 @@ fn restore_plan_inner(
     let stage = staging_dir()?;
     let mut count = 0usize;
     let mut restored_bytes: u64 = 0;
+    let mut problems: Vec<String> = Vec::new();
     for rec in &records {
         if rec.status == Status::Error {
             progress.error(
@@ -1162,7 +1168,50 @@ fn restore_plan_inner(
             Ok(()) => {
                 count += 1;
                 restored_bytes += rec.size;
-                progress.item(&rel_out, false, rec.size, false);
+                if !check {
+                    progress.item(&rel_out, false, rec.size, false);
+                } else {
+                    // Hash the restored plaintext and compare with the
+                    // manifest: proves the write path end-to-end.
+                    match &rec.sha256 {
+                        Some(expected) => {
+                            match crate::s3::sha256_file(&out_path) {
+                                Ok(actual) if &actual == expected => {
+                                    progress.item(&rel_out, false, rec.size, false);
+                                }
+                                Ok(actual) => {
+                                    let msg = format!(
+                                        "hash mismatch: manifest {expected} actual {actual}"
+                                    );
+                                    progress.error(&rel_out, false, &msg);
+                                    problems.push(format!(
+                                        "hash mismatch for {}: {msg}",
+                                        rec.rel
+                                    ));
+                                }
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    progress.error(&rel_out, false, &msg);
+                                    problems.push(format!(
+                                        "cannot hash restored {}: {msg}",
+                                        rec.rel
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            progress.error(
+                                &rel_out,
+                                false,
+                                "no sha256 recorded in the manifest",
+                            );
+                            problems.push(format!(
+                                "missing sha256 in manifest for {}",
+                                rec.rel
+                            ));
+                        }
+                    }
+                }
             }
             Err(e) => {
                 progress.error(&rel_out, false, &format!("{e:#}"));
@@ -1180,10 +1229,30 @@ fn restore_plan_inner(
         crate::progress::human_bytes(restored_bytes),
         out_dir.display()
     ));
+    if check {
+        if problems.is_empty() {
+            progress.info_line(&format!(
+                "[{}] restore --check: all SHA-256 hashes match the manifest",
+                plan.name
+            ));
+        } else {
+            progress.info_line(&format!(
+                "[{}] restore --check: {} problem(s)",
+                plan.name,
+                problems.len()
+            ));
+        }
+    }
     crate::log::info(
         "restore_done",
-        serde_json::json!({"plan": plan.name, "run_id": run_id, "files": count, "bytes": restored_bytes}),
+        serde_json::json!({"plan": plan.name, "run_id": run_id, "files": count, "bytes": restored_bytes, "check": check, "problems": problems.len()}),
     );
+    if check && !problems.is_empty() {
+        anyhow::bail!(
+            "restore --check failed: {} problem(s) (see errors above)",
+            problems.len()
+        );
+    }
     Ok(count)
 }
 

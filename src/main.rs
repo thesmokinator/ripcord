@@ -92,6 +92,10 @@ enum Command {
         /// Environment variable holding the passphrase (encrypted plans).
         #[arg(long)]
         passphrase_env: Option<String>,
+        /// After restoring each file, hash it and compare with the
+        /// manifest SHA-256; mismatches fail the restore.
+        #[arg(long)]
+        check: bool,
     },
     /// List recorded runs/snapshots of a plan.
     Snapshots {
@@ -313,7 +317,7 @@ fn real_main() -> Result<std::process::ExitCode> {
                 std::process::ExitCode::from(2)
             })
         }
-        Command::Restore { plan, all, out, run, passphrase_env } => {
+        Command::Restore { plan, all, out, run, passphrase_env, check } => {
             let (cfg, _) = load_cfg(&cli)?;
             let plans: Vec<&config::Plan> = if *all {
                 cfg.plans.iter().collect()
@@ -331,6 +335,7 @@ fn real_main() -> Result<std::process::ExitCode> {
                     run.as_deref(),
                     passphrase.as_deref(),
                     cli.quiet,
+                    *check,
                 )?;
                 results.push(serde_json::json!({
                     "plan": p.name, "out": out.display().to_string(), "files": count

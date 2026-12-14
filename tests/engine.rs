@@ -73,7 +73,7 @@ fn incremental_run_skip_and_update() {
 
     // Restore reproduces the tree.
     let out = root.join("out");
-    let n = restore_plan(&cfg, &plan, &out, None, None, true).unwrap();
+    let n = restore_plan(&cfg, &plan, &out, None, None, true, false).unwrap();
     assert_eq!(n, 2);
     assert_eq!(std::fs::read_to_string(out.join("docs/sub/b.txt")).unwrap(), "world!!");
 }
@@ -173,7 +173,7 @@ fn encrypted_run_hides_names_and_restores() {
 
     // Restore with the passphrase reproduces name and content.
     let out = root.join("out");
-    let n = restore_plan(&cfg, &plan, &out, None, Some("test-passphrase-123"), true).unwrap();
+    let n = restore_plan(&cfg, &plan, &out, None, Some("test-passphrase-123"), true, false).unwrap();
     assert_eq!(n, 1);
     assert_eq!(
         std::fs::read_to_string(out.join("docs/secret-plan.pdf")).unwrap(),
@@ -223,7 +223,7 @@ fn prune_removes_old_snapshots_and_keeps_latest_restorable() {
     }
 
     let out = root.join("out");
-    let n = restore_plan(&cfg, &plan, &out, None, None, true).unwrap();
+    let n = restore_plan(&cfg, &plan, &out, None, None, true, false).unwrap();
     assert_eq!(n, 2);
     assert_eq!(std::fs::read_to_string(out.join("docs/stable.bin")).unwrap(), "stable-content");
     assert_eq!(
@@ -334,6 +334,33 @@ fn deep_verify_encrypted_intact_and_corrupt_ciphertext() {
     let problems = verify_plan(&cfg, &plan, None, true, true).unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("docs/secret.bin"), "{}", problems[0]);
+}
+
+#[test]
+fn restore_check_passes_intact_and_detects_corruption() {
+    let root = temp_root("restorecheck");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(&src.join("b.txt"), "beta!");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
+    let plan = cfg.plans[0].clone();
+    run_plan(&cfg, &plan, false, false, true).unwrap();
+
+    let out = root.join("out");
+    let n = restore_plan(&cfg, &plan, &out, None, None, true, true).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(std::fs::read_to_string(out.join("docs/a.txt")).unwrap(), "alpha");
+
+    // Corrupt the stored object: restore --check must fail afterwards
+    // (the file is written, then its hash mismatches the manifest).
+    write(&dest.join("docs/a.txt"), "zlpha");
+    let out2 = root.join("out2");
+    let err = restore_plan(&cfg, &plan, &out2, None, None, true, true).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("restore --check failed"), "{msg}");
+    assert!(msg.contains("1 problem"), "{msg}");
 }
 
 #[test]

@@ -92,6 +92,7 @@ ripcord verify --plan <name> --deep                 # also download+decrypt+hash
 ripcord restore --plan <name> --out <dir>           # restore one plan
 ripcord restore --all --out <dir>                   # restore every plan into one tree
 ripcord restore --plan <name> --run <id> --out <dir>
+ripcord restore --plan <name> --out <dir> --check    # hash each restored file vs manifest SHA-256
 ripcord prune --plan <name> --keep-last 7 --keep-daily 14          # dry run
 ripcord prune --plan <name> --keep-last 7 --keep-daily 14 --yes    # apply
 ripcord helper-app --out ~/Applications             # macOS Photos TCC bundle
