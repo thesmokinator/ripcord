@@ -90,6 +90,43 @@ pub fn decrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
     decrypt_file_progress(passphrase, src, dst, None)
 }
 
+/// Decrypts an age file at `src` into `writer`, streaming from disk
+/// (the decryptor reads the file directly) so memory use is bounded
+/// regardless of object size. Returns plaintext bytes produced and
+/// reports the cumulative count through `on_progress`.
+fn decrypt_to_writer<W: Write>(
+    passphrase: &str,
+    src: &Path,
+    writer: &mut W,
+    on_progress: Option<crate::dest::ProgressHandle>,
+) -> Result<u64> {
+    use std::io::Read;
+    let input = std::fs::File::open(src)
+        .with_context(|| format!("cannot open {} for decryption", src.display()))?;
+    let decryptor = age::Decryptor::new(input).context("not an age file")?;
+    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
+    let identity = age::scrypt::Identity::new(secret);
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .context("age decryption failed (wrong passphrase?)")?;
+    let mut buf = [0u8; 256 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).context("age decryption failed")?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .context("age decryption failed")?;
+        total += n as u64;
+        if let Some(cb) = &on_progress {
+            cb(total);
+        }
+    }
+    Ok(total)
+}
+
 /// Decrypts an age file at `src` to `dst`, reporting cumulative
 /// plaintext bytes written through `on_progress` as chunks are
 /// produced (live per-file restore progress for encrypted objects).
@@ -99,35 +136,43 @@ pub fn decrypt_file_progress(
     dst: &Path,
     on_progress: Option<crate::dest::ProgressHandle>,
 ) -> Result<()> {
-    use std::io::{Read, Write};
-    let mut input = std::fs::File::open(src)
-        .with_context(|| format!("cannot open {} for decryption", src.display()))?;
-    let mut ciphertext = Vec::new();
-    input.read_to_end(&mut ciphertext).context("cannot read ciphertext")?;
-    let decryptor = age::Decryptor::new(&ciphertext[..]).context("not an age file")?;
-    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let identity = age::scrypt::Identity::new(secret);
-    let mut reader = decryptor
-        .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .context("age decryption failed (wrong passphrase?)")?;
     let mut output = std::fs::File::create(dst)
         .with_context(|| format!("cannot create {}", dst.display()))?;
-    let mut buf = [0u8; 256 * 1024];
-    let mut total: u64 = 0;
-    loop {
-        let n = reader.read(&mut buf).context("age decryption failed")?;
-        if n == 0 {
-            break;
-        }
-        output
-            .write_all(&buf[..n])
-            .context("age decryption failed")?;
-        total += n as u64;
-        if let Some(cb) = &on_progress {
-            cb(total);
-        }
-    }
+    decrypt_to_writer(passphrase, src, &mut output, on_progress)?;
     Ok(())
+}
+
+/// Streaming writer feeding a SHA-256 hasher (for deep verification
+/// of encrypted objects without materializing the plaintext).
+struct HashWriter {
+    hasher: Sha256,
+}
+
+impl Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest as _;
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Decrypts an age file at `src` and returns the SHA-256 hex digest
+/// of the plaintext, reporting cumulative plaintext bytes through
+/// `on_progress`. Used by deep verification: proves the stored
+/// ciphertext decrypts to exactly the bytes hashed at backup time.
+pub fn decrypt_file_sha256(
+    passphrase: &str,
+    src: &Path,
+    on_progress: Option<crate::dest::ProgressHandle>,
+) -> Result<String> {
+    use sha2::Digest as _;
+    let mut writer = HashWriter { hasher: Sha256::new() };
+    decrypt_to_writer(passphrase, src, &mut writer, on_progress)?;
+    Ok(hex::encode(writer.hasher.finalize()))
 }
 
 /// Encrypts an in-memory payload (used for manifests) to bytes.
@@ -350,6 +395,39 @@ mod tests {
         decrypt_file_progress("pw-dec-progress", &enc, &dec, Some(cb)).unwrap();
         assert_eq!(seen.load(Ordering::Relaxed), payload.len() as u64);
         assert_eq!(std::fs::read(&dec).unwrap(), payload);
+    }
+
+    #[test]
+    fn decrypt_file_sha256_matches_plaintext_and_reports_progress() {
+        use sha2::Digest as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile_dir();
+        let src = dir.join("hash-plain.bin");
+        let enc = dir.join("hash-enc.age");
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+        encrypt_file("pw-hash", &src, &enc).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(&payload);
+        let expected = hex::encode(hasher.finalize());
+        let seen = Arc::new(AtomicU64::new(0));
+        let seen2 = Arc::clone(&seen);
+        let cb: crate::dest::ProgressHandle =
+            Arc::new(move |done: u64| seen2.store(done, Ordering::Relaxed));
+        let digest = decrypt_file_sha256("pw-hash", &enc, Some(cb)).unwrap();
+        assert_eq!(digest, expected);
+        assert_eq!(seen.load(Ordering::Relaxed), payload.len() as u64);
+    }
+
+    #[test]
+    fn decrypt_file_sha256_wrong_passphrase_errors() {
+        let dir = tempfile_dir();
+        let src = dir.join("hash2-plain.txt");
+        let enc = dir.join("hash2-enc.age");
+        std::fs::write(&src, b"hello ripcord").unwrap();
+        encrypt_file("right-passphrase", &src, &enc).unwrap();
+        assert!(decrypt_file_sha256("wrong-passphrase", &enc, None).is_err());
     }
 
     #[test]
