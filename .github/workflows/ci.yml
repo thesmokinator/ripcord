@@ -15,8 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         # macOS-only project: iCloud Drive and Photos exist only on
-        # macOS/iOS, so CI tests run on macOS exclusively (the audit
-        # job below still runs on Ubuntu).
+        # macOS/iOS, so CI runs on macOS exclusively.
         os: [macos-latest]
     steps:
       - uses: actions/checkout@v7
