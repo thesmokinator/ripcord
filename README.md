@@ -185,7 +185,7 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 ## Development
 
 ```sh
-cargo test                          # 37 tests: unit + folder engine + CLI end-to-end
+cargo test                          # 109 tests: unit + folder engine + CLI end-to-end
 cargo clippy --all-targets -- -D warnings
 ```
 

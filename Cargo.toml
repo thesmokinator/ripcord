@@ -5,6 +5,7 @@ edition = "2021"
 description = "Backup CLI for iCloud Photos and iCloud Drive to local/NAS/SMB/NFS folders and S3, with optional age encryption"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/thesmokinator/ripcord"
 rust-version = "1.85"
 
 [[bin]]
