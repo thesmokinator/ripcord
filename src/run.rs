@@ -1187,20 +1187,23 @@ fn restore_plan_inner(
     Ok(count)
 }
 
-/// Verifies one run's manifest against the destination (existence of
-/// every referenced object). Returns a list of problems. Object
-/// existence is checked in parallel (`head_many`, the same pool the
-/// backup pre-check uses) while progress is reported on stderr
-/// unless `quiet`: a spinner with a live `verifying done/total`
-/// counter on a terminal, periodic lines when redirected.
+/// Verifies one run's manifest against the destination and returns a
+/// list of problems. Shallow mode checks existence of every
+/// referenced object in parallel (`head_many_detailed`, the same pool
+/// the backup pre-check uses). Deep mode (`deep = true`) additionally
+/// downloads every object, decrypts it when the plan is encrypted,
+/// hashes the plaintext and compares it with the SHA-256 recorded in
+/// the manifest at backup time — proving the backup is restorable
+/// byte-for-byte. Progress is reported on stderr unless `quiet`.
 pub fn verify_plan(
     cfg: &Config,
     plan: &Plan,
     run_id: Option<&str>,
     quiet: bool,
+    deep: bool,
 ) -> Result<Vec<String>> {
     let mut progress = crate::progress::Progress::new(&plan.name, quiet);
-    let result = verify_plan_inner(cfg, plan, run_id, &mut progress);
+    let result = verify_plan_inner(cfg, plan, run_id, deep, &mut progress);
     progress.finish();
     result
 }
@@ -1209,6 +1212,7 @@ fn verify_plan_inner(
     cfg: &Config,
     plan: &Plan,
     run_id: Option<&str>,
+    deep: bool,
     progress: &mut crate::progress::Progress,
 ) -> Result<Vec<String>> {
     let dest = cfg.destination(&plan.destination).context("unknown destination")?;
@@ -1257,6 +1261,30 @@ fn verify_plan_inner(
         crate::progress::human_bytes(total_bytes),
         dest.id()
     ));
+    if deep {
+        let (problems, checked, processed_bytes) = deep_verify_records(
+            store.as_ref(),
+            plan,
+            &root,
+            &records,
+            passphrase.as_deref(),
+            progress,
+        )?;
+        progress.info_line(&format!(
+            "[{}] deep verified {}/{} object(s) ({}) for run {}: {} problem(s)",
+            plan.name,
+            checked,
+            entries.len(),
+            crate::progress::human_bytes(processed_bytes),
+            run_id_owned,
+            problems.len()
+        ));
+        crate::log::info(
+            "verify_done",
+            serde_json::json!({"plan": plan.name, "run_id": run_id_owned, "deep": true, "checked": checked, "problems": problems.len()}),
+        );
+        return Ok(problems);
+    }
     let workers = head_workers();
     progress.verifying_start(unique_keys.len(), workers);
     let counter = progress.verify_counter();
@@ -1283,6 +1311,96 @@ fn verify_plan_inner(
         serde_json::json!({"plan": plan.name, "run_id": run_id_owned, "checked": checked, "problems": problems.len()}),
     );
     Ok(problems)
+}
+
+/// Deep-verifies content: downloads every non-error record's object
+/// to a staging file, decrypts it when encrypted (hashing the
+/// plaintext stream in that case, without writing it to disk) and
+/// compares the SHA-256 with the manifest. Per-object failures are
+/// collected as problems and do not abort the check. Returns
+/// `(problems, objects_checked, plaintext_bytes_hashed)`.
+#[allow(clippy::too_many_arguments)]
+fn deep_verify_records(
+    store: &dyn Store,
+    plan: &Plan,
+    root: &str,
+    records: &[Record],
+    passphrase: Option<&str>,
+    progress: &mut crate::progress::Progress,
+) -> Result<(Vec<String>, usize, u64)> {
+    if plan.encrypt && passphrase.is_none() {
+        anyhow::bail!("deep verification of an encrypted plan requires the passphrase");
+    }
+    let targets: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.status != Status::Error)
+        .collect();
+    progress.deep_verifying_start(targets.len());
+    let stage = staging_dir()?;
+    let mut problems: Vec<String> = Vec::new();
+    let mut checked: usize = 0;
+    let mut processed_bytes: u64 = 0;
+    for (idx, rec) in targets.iter().enumerate() {
+        checked += 1;
+        let key = match &rec.ref_key {
+            Some(_) => rec.ref_key.clone().unwrap(),
+            None => object_key(root, &rec.name, plan.encrypt),
+        };
+        let Some(expected) = &rec.sha256 else {
+            progress.error(&rec.rel, false, "no sha256 recorded in the manifest");
+            problems.push(format!("missing sha256 in manifest for {} ({key})", rec.rel));
+            continue;
+        };
+        let outcome = (|| -> Result<String> {
+            if plan.encrypt {
+                let tmp = stage.join(&rec.name);
+                progress.download_started(&rec.rel, rec.size);
+                let handle = progress.file_progress_handle();
+                store.download_to_progress(&key, &tmp, Some(handle.clone()))?;
+                progress.download_started(&rec.rel, rec.size);
+                let digest = crate::encrypt::decrypt_file_sha256(
+                    passphrase.unwrap(),
+                    &tmp,
+                    Some(handle),
+                )?;
+                let _ = std::fs::remove_file(&tmp);
+                Ok(digest)
+            } else {
+                let tmp = stage.join(format!("verify-{idx}"));
+                progress.download_started(&rec.rel, rec.size);
+                store.download_to_progress(
+                    &key,
+                    &tmp,
+                    Some(progress.file_progress_handle()),
+                )?;
+                let digest = crate::s3::sha256_file(&tmp)?;
+                let _ = std::fs::remove_file(&tmp);
+                Ok(digest)
+            }
+        })();
+        match outcome {
+            Ok(actual) if &actual == expected => {
+                processed_bytes += rec.size;
+                progress.item(&rec.rel, false, rec.size, false);
+            }
+            Ok(actual) => {
+                processed_bytes += rec.size;
+                let msg = format!("hash mismatch: manifest {expected} actual {actual}");
+                progress.error(&rec.rel, false, &msg);
+                problems.push(format!("hash mismatch for {} ({key}): {msg}", rec.rel));
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                progress.error(&rec.rel, false, &msg);
+                problems.push(format!(
+                    "cannot verify content of {} ({key}): {msg}",
+                    rec.rel
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage);
+    Ok((problems, checked, processed_bytes))
 }
 
 /// Information about one stored run of a plan.

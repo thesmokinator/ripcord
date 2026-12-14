@@ -69,7 +69,7 @@ fn incremental_run_skip_and_update() {
     assert_eq!(r3.skipped, 1);
     assert_eq!(std::fs::read_to_string(dest.join("docs/a.txt")).unwrap(), "hello changed, longer");
 
-    assert!(verify_plan(&cfg, &plan, None, true).unwrap().is_empty());
+    assert!(verify_plan(&cfg, &plan, None, true, false).unwrap().is_empty());
 
     // Restore reproduces the tree.
     let out = root.join("out");
@@ -270,6 +270,70 @@ fn hidden_files_skipped_by_default_unless_opted_in() {
     assert!(dest2.join("docs/.DS_Store").exists());
     assert!(dest2.join("docs/.hidden/secret.txt").exists());
     assert!(dest2.join("docs/sub/.hiddenfile").exists());
+}
+
+#[test]
+fn deep_verify_passes_intact_and_detects_plain_corruption() {
+    let root = temp_root("deepplain");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "hello");
+    write(&src.join("b.txt"), "world!!");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
+    let plan = cfg.plans[0].clone();
+    run_plan(&cfg, &plan, false, false, true).unwrap();
+
+    // Intact backup: deep verification passes (download + hash).
+    assert!(verify_plan(&cfg, &plan, None, true, true).unwrap().is_empty());
+
+    // Corrupt a stored object in place (same size): shallow (existence)
+    // still passes, deep must report exactly one hash mismatch.
+    write(&dest.join("docs/a.txt"), "hallo");
+    assert!(verify_plan(&cfg, &plan, None, true, false).unwrap().is_empty());
+    let problems = verify_plan(&cfg, &plan, None, true, true).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("hash mismatch"), "{}", problems[0]);
+    assert!(problems[0].contains("docs/a.txt"), "{}", problems[0]);
+}
+
+#[test]
+fn deep_verify_encrypted_intact_and_corrupt_ciphertext() {
+    std::env::set_var("RIPCORD_DEEP_PASSPHRASE", "deep-test-passphrase");
+    let root = temp_root("deepenc");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("secret.bin"), "top secret content for deep verify");
+
+    let cfg = cfg_with_plan(
+        dest.clone(),
+        src.clone(),
+        Mode::Incremental,
+        true,
+        Some("RIPCORD_DEEP_PASSPHRASE".to_string()),
+    );
+    let plan = cfg.plans[0].clone();
+    run_plan(&cfg, &plan, false, false, true).unwrap();
+
+    // Intact encrypted backup: download + decrypt + hash matches.
+    assert!(verify_plan(&cfg, &plan, None, true, true).unwrap().is_empty());
+
+    // Flip a byte in the ciphertext: deep verification must report
+    // the object (decrypt failure or hash mismatch), not pass.
+    let data_dir = dest.join("data");
+    let object = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .next()
+        .expect("one ciphertext object");
+    let mut bytes = std::fs::read(&object).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&object, &bytes).unwrap();
+    let problems = verify_plan(&cfg, &plan, None, true, true).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("docs/secret.bin"), "{}", problems[0]);
 }
 
 #[test]

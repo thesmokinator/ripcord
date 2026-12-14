@@ -265,6 +265,17 @@ fn render(inner: &Inner, tty: bool) -> String {
             inner.verify_workers,
             elapsed
         )
+    } else if inner.phase == "deep verifying" {
+        format!(
+            "[{}] deep verifying: {}/{} verified_bytes={} errors={} elapsed={}{}",
+            inner.plan,
+            inner.done,
+            total,
+            inner.bytes_copied,
+            inner.errors,
+            elapsed,
+            tail
+        )
     } else if inner.phase == "restoring" {
         format!(
             "[{}] restoring: {}/{} restored_bytes={} errors={} elapsed={}{}",
@@ -443,6 +454,13 @@ impl Progress {
     /// label the TTY line shows (`[plan] restoring 12/498 ...`).
     pub fn restoring_start(&mut self, total: usize) {
         self.begin_phase("restoring", "restoring", Some(total));
+    }
+
+    /// Marks the start of a deep (content) verification: like
+    /// `restoring`, the phase is preserved across items and the TTY
+    /// line reads `[plan] deep verifying done/total ...`.
+    pub fn deep_verifying_start(&mut self, total: usize) {
+        self.begin_phase("deep verifying", "deep verifying", Some(total));
     }
 
     /// Records one processed item and (off-TTY) emits a status line
@@ -773,6 +791,21 @@ mod tests {
             assert_eq!(inner.current, "Files/big.bin");
         }
         p.finish();
+    }
+
+    #[test]
+    fn render_deep_verifying_plain_uses_verified_bytes_label() {
+        let mut inner = sample_inner();
+        inner.phase = "deep verifying".to_string();
+        inner.source = "deep verifying".to_string();
+        inner.total = Some(495);
+        inner.done = 12;
+        let plain = render(&inner, false);
+        assert!(plain.contains("[drive-b2] deep verifying: 12/495"), "{plain}");
+        assert!(plain.contains("verified_bytes=812000000"), "{plain}");
+        assert!(!plain.contains("copied_bytes"), "{plain}");
+        let tty_line = render(&inner, true);
+        assert!(tty_line.contains("[drive-b2] deep verifying 12/495"), "{tty_line}");
     }
 
     #[test]

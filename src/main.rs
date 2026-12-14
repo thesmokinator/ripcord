@@ -69,6 +69,11 @@ enum Command {
         /// Run id (default: the plan's last run).
         #[arg(long)]
         run: Option<String>,
+        /// Also download and hash every object (decrypting when the
+        /// plan is encrypted) and compare each SHA-256 with the
+        /// manifest — proves the backup restores byte-for-byte.
+        #[arg(long)]
+        deep: bool,
     },
     /// Restore a run into a local directory.
     Restore {
@@ -283,15 +288,15 @@ fn real_main() -> Result<std::process::ExitCode> {
             }
             Ok(std::process::ExitCode::SUCCESS)
         }
-        Command::Verify { plan, run } => {
+        Command::Verify { plan, run, deep } => {
             let (cfg, _) = load_cfg(&cli)?;
             let p = cfg.plan(plan).with_context(|| format!("unknown plan '{plan}'"))?;
-            let problems = run::verify_plan(&cfg, p, run.as_deref(), cli.quiet)?;
+            let problems = run::verify_plan(&cfg, p, run.as_deref(), cli.quiet, *deep)?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "plan": plan, "ok": problems.is_empty(), "problems": problems
+                        "plan": plan, "deep": deep, "ok": problems.is_empty(), "problems": problems
                     }))?
                 );
             } else if problems.is_empty() {

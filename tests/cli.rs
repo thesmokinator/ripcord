@@ -244,6 +244,76 @@ fn cli_verify_and_restore_report_progress_on_stderr() {
 }
 
 #[test]
+fn cli_verify_deep_detects_corruption() {
+    let root = tempdir("deep");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(&src.join("b.txt"), "beta!");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"snap\"\ndestination = \"d\"\nmode = \"snapshot\"\nencrypt = false\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+    let out = run(&["--config", cfg.to_str().unwrap(), "run", "--plan", "snap"]);
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    // Deep verify on the intact backup passes and reports progress.
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "verify",
+        "--plan",
+        "snap",
+        "--deep",
+    ]);
+    assert!(out.status.success(), "deep verify failed: {}", stderr(&out));
+    assert!(stdout(&out).contains("OK"), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("deep"), "deep verify stderr lacks progress: {err}");
+    assert!(err.contains("2/2"), "deep verify stderr lacks completed count: {err}");
+
+    // Corrupt one stored object in place (same size).
+    let run_dir = std::fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_dir() && p.file_name().map(|n| n != ".ripcord").unwrap_or(false))
+        .expect("snapshot run dir");
+    write(&run_dir.join("docs/a.txt"), "zlpha");
+
+    // Shallow verify only checks existence, so it still passes.
+    let out = run(&["--config", cfg.to_str().unwrap(), "verify", "--plan", "snap"]);
+    assert!(out.status.success(), "shallow verify failed: {}", stderr(&out));
+    assert!(stdout(&out).contains("OK"), "{}", stdout(&out));
+
+    // Deep verify downloads and hashes the content: mismatch is fatal.
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "verify",
+        "--plan",
+        "snap",
+        "--deep",
+    ]);
+    assert!(!out.status.success(), "deep verify must fail on corruption");
+    assert!(stdout(&out).contains("PROBLEM"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("hash mismatch"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("docs/a.txt"), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("deep"),
+        "deep verify of damaged backup lacks progress: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn cli_init_writes_sample_config() {
     let root = tempdir("init");
     let cfg = root.join("nested/config.toml");
