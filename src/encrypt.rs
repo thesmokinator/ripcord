@@ -130,7 +130,10 @@ fn hmac_key(passphrase: &str) -> Vec<u8> {
 /// Returns the encrypted object name for a plaintext-relative path, e.g.
 /// `Files/Documents/contract.pdf` becomes a 64-char hex string.
 pub fn encrypted_name(passphrase: &str, rel_path: &Path) -> String {
-    let rel = rel_path.to_string_lossy().replace('\\', "/");
+    // Escape backslashes (upper-case names keep their old hashes:
+    // paths without a backslash are unchanged) so a single component
+    // like `a\b` can never collide with the path `a/b`.
+    let rel = rel_path.to_string_lossy().replace('\\', "\\\\");
     let mut mac =
         HmacSha256::new_from_slice(&hmac_key(passphrase)).expect("HMAC accepts any key length");
     mac.update(rel.as_bytes());
@@ -523,7 +526,8 @@ for manifest in manifests:
                     print(f"ERROR {exc}", file=sys.stderr)
                     errors += 1
                     continue
-                ref = entry.get("ref")
+                # ripcord manifests call this field "ref_key".
+                ref = entry.get("ref_key") or entry.get("ref")
                 src = None
                 if ref:
                     for cand in backup_roots:
@@ -570,6 +574,17 @@ mod tests {
         assert_ne!(a, c);
         assert!(!a.contains("pdf"));
         assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn name_distinguishes_backslash_from_separator() {
+        // A single Unix component containing a backslash must not
+        // collide with the two-component path a/b (the old code
+        // replaced '\\' with '/', merging them into one object).
+        let backslash = encrypted_name("pw", Path::new("a\\b"));
+        let separator = encrypted_name("pw", Path::new("a/b"));
+        assert_ne!(backslash, separator);
+        assert_eq!(backslash, encrypted_name("pw", Path::new("a\\b")));
     }
 
     /// Speeds up scrypt in tests (the production default is 18).

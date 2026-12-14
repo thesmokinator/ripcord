@@ -45,7 +45,7 @@ impl Mode {
 
 /// A backup destination.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Destination {
     /// A local folder (attached drive, NAS/SMB/NFS mount, any mounted path).
     Folder {
@@ -110,9 +110,15 @@ impl Destination {
 
 /// An extra folder source, referenced by id from plans.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderSource {
     /// Unique source id referenced by plans.
     pub id: String,
+    /// Legacy field from early sample configs (`kind = "folder"` on
+    /// sources). Accepted for backward compatibility and validated
+    /// to be `"folder"` when present; it carries no meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Folder to back up. Its contents are stored under `<id>/` at the
     /// destination (for encrypted plans, under HMAC names).
     pub path: PathBuf,
@@ -120,6 +126,7 @@ pub struct FolderSource {
 
 /// A backup plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Plan {
     /// Unique plan name.
     pub name: String,
@@ -182,6 +189,7 @@ impl Plan {
 
 /// Optional global settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Path of the compiled Photos exporter helper binary. When unset,
     /// ripcord compiles (and caches) its embedded Swift helper.
@@ -206,6 +214,7 @@ pub struct Settings {
 
 /// The full ripcord configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Destinations.
     pub destinations: Vec<Destination>,
@@ -270,6 +279,11 @@ impl Config {
         for s in &self.sources {
             if !source_ids.insert(s.id.clone()) {
                 bail!("duplicate or reserved source id '{}'", s.id);
+            }
+            if let Some(kind) = &s.kind {
+                if kind != "folder" {
+                    bail!("source '{}': unsupported kind '{kind}' (only \"folder\" exists)", s.id);
+                }
             }
         }
         let mut plan_names = std::collections::HashSet::new();
@@ -419,7 +433,6 @@ prefix = "ripcord"
 
 [[sources]]
 id = "docs"
-kind = "folder"
 path = "/Users/you/Documents"
 
 # Encrypted Photos backup on the NAS (names and contents encrypted).
@@ -470,6 +483,51 @@ mod tests {
         assert!(!cfg.plan_include_hidden(&cfg.plans[0].clone()));
         cfg.plans[0].include_hidden = Some(true);
         assert!(cfg.plan_include_hidden(&cfg.plans[0].clone()));
+    }
+
+    #[test]
+    fn unknown_config_keys_fail_closed() {
+        // A misspelled `encryptt` must not silently produce a
+        // plaintext backup: unknown keys are load errors.
+        let typo_plan = r#"
+[[destinations]]
+id = "d"
+kind = "folder"
+path = "/tmp/x"
+[[plans]]
+name = "p"
+destination = "d"
+mode = "snapshot"
+encryptt = true
+sources = ["photos"]
+"#;
+        assert!(toml::from_str::<Config>(typo_plan).is_err());
+        // Unknown keys on destinations are rejected too.
+        let typo_dest = r#"
+[[destinations]]
+id = "d"
+kind = "folder"
+path = "/tmp/x"
+bogus_field = 1
+[[plans]]
+name = "p"
+destination = "d"
+sources = ["photos"]
+"#;
+        assert!(toml::from_str::<Config>(typo_dest).is_err());
+        // Unknown top-level keys are rejected.
+        let typo_top = r#"
+bogus_top = true
+[[destinations]]
+id = "d"
+kind = "folder"
+path = "/tmp/x"
+[[plans]]
+name = "p"
+destination = "d"
+sources = ["photos"]
+"#;
+        assert!(toml::from_str::<Config>(typo_top).is_err());
     }
 
     #[test]

@@ -116,7 +116,16 @@ fn manifest_chunk_keys(
         .into_iter()
         .filter(|k| k.starts_with(&stem) && k.contains(".part-"))
         .collect();
-    keys.sort();
+    // Numeric sequence order: lexicographic sorting would place
+    // part-10000 before part-9999.
+    fn chunk_seq(key: &str) -> u64 {
+        key.rsplit(".part-")
+            .next()
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    }
+    keys.sort_by_key(|k| chunk_seq(k));
     Ok(keys)
 }
 
@@ -236,6 +245,42 @@ fn lock_path(dest: &Destination, plan_name: &str) -> PathBuf {
     }
 }
 
+/// Lock file path shared by every plan on a destination. The
+/// destination state file (`.ripcord/state.json`) is per
+/// destination, not per plan: two plans on one destination running
+/// as separate processes must not load-modify-save it concurrently
+/// or they lose each other's `last_run`/snapshot bookkeeping.
+///
+/// Note these are local advisory locks on this machine only (for S3
+/// destinations the lock files live in ripcord's local cache), so
+/// concurrent ripcord processes on *different* machines against the
+/// same S3 bucket are not coordinated; don't schedule that.
+fn destination_lock_path(dest: &Destination) -> PathBuf {
+    match dest {
+        Destination::Folder { path, .. } => {
+            path.join(".ripcord/locks").join("destination.lock")
+        }
+        Destination::S3 { .. } => crate::photos::cache_dir()
+            .join("locks")
+            .join(format!("{}.lock", dest.id())),
+    }
+}
+
+/// Held write locks for an operation that mutates destination
+/// state: destination-scoped first, then plan-scoped (always this
+/// order, to avoid lock-order inversion between processes).
+struct WriteLocks {
+    _destination: PlanLock,
+    _plan: PlanLock,
+}
+
+fn acquire_write_locks(dest: &Destination, plan_name: &str) -> Result<WriteLocks> {
+    Ok(WriteLocks {
+        _destination: PlanLock::try_acquire(&destination_lock_path(dest))?,
+        _plan: PlanLock::try_acquire(&lock_path(dest, plan_name))?,
+    })
+}
+
 /// Loads destination state (empty when absent).
 pub fn load_state(store: &dyn Store) -> Result<State> {
     match store.get_bytes(STATE_KEY)? {
@@ -258,26 +303,32 @@ pub fn load_manifest(
     encrypt: bool,
     passphrase: Option<&str>,
 ) -> Result<Option<Vec<Record>>> {
-    // Legacy single-file layout first (backups written before chunking).
+    // Legacy single-file layout (backups written before chunking)
+    // followed by any appended chunks: a run interrupted under the
+    // legacy layout and resumed by this code has records in both,
+    // and neither part may be silently dropped.
+    let mut out = Vec::new();
+    let mut found = false;
     let key = manifest_key(run_id, mode, encrypt);
     if let Some(bytes) = store.get_bytes(&key)? {
-        return decode_manifest(&bytes, encrypt, passphrase, &key);
-    }
-    // Chunked layout: concatenate part-0000.. in order.
-    let chunks = manifest_chunk_keys(store, run_id, mode)?;
-    if chunks.is_empty() {
-        return Ok(None);
-    }
-    let mut out = Vec::new();
-    for chunk in &chunks {
-        let Some(bytes) = store.get_bytes(chunk)? else {
-            continue;
-        };
-        if let Some(records) = decode_manifest(&bytes, encrypt, passphrase, chunk)? {
+        found = true;
+        if let Some(records) = decode_manifest(&bytes, encrypt, passphrase, &key)? {
             out.extend(records);
         }
     }
-    Ok(Some(out))
+    // Chunked layout: concatenate part-0000.. in numeric order. A
+    // listed chunk that cannot be fetched is a hard error, never a
+    // silently shortened manifest.
+    for chunk in manifest_chunk_keys(store, run_id, mode)? {
+        found = true;
+        let bytes = store
+            .get_bytes(&chunk)?
+            .with_context(|| format!("manifest chunk {chunk} disappeared while loading run {run_id}"))?;
+        if let Some(records) = decode_manifest(&bytes, encrypt, passphrase, &chunk)? {
+            out.extend(records);
+        }
+    }
+    Ok(if found { Some(out) } else { None })
 }
 
 /// Decodes one manifest object/chunk (decrypting when needed).
@@ -307,6 +358,7 @@ fn decode_manifest(
 pub fn build_providers<'a>(
     cfg: &'a Config,
     plan: &'a Plan,
+    quiet: bool,
 ) -> Vec<Box<dyn SourceProvider + 'a>> {
     let home = crate::config::home_dir();
     let timeout = cfg.download_timeout(plan);
@@ -316,10 +368,14 @@ pub fn build_providers<'a>(
         match name.as_str() {
             "photos" => providers.push(Box::new(crate::photos::PhotosProvider::new(
                 cfg.settings.photos_helper_path.clone(),
+                quiet,
             ))),
-            "icloud-drive" => {
-                providers.push(Box::new(ICloudDriveProvider::new(&home, timeout, include_hidden)))
-            }
+            "icloud-drive" => providers.push(Box::new(ICloudDriveProvider::new(
+                &home,
+                timeout,
+                include_hidden,
+                quiet,
+            ))),
             other => {
                 if let Some(folder) = cfg.folder_source(other) {
                     providers.push(Box::new(FolderProvider::new(
@@ -442,6 +498,7 @@ fn cleanup_stale_staging() {
         let Some(rest) = name
             .strip_prefix("ripcord-stage-")
             .or_else(|| name.strip_prefix("ripcord-enc-"))
+            .or_else(|| name.strip_prefix("ripcord-photos-"))
         else {
             continue;
         };
@@ -471,17 +528,33 @@ fn cleanup_stale_staging() {
 }
 
 /// Staging directory for objects being encrypted before upload.
+/// Created with `create_dir` (fails if the name is taken, never
+/// follows a pre-planted symlink) under an unpredictable name,
+/// owner-only on Unix.
 fn staging_dir() -> Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ripcord-stage-{}-{n}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    let base = std::env::temp_dir();
+    for _ in 0..100 {
+        let dir = base.join(format!(
+            "ripcord-stage-{}-{:016x}",
+            std::process::id(),
+            crate::dest::random_u64()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("cannot create staging dir {}", dir.display()))
+            }
+        }
+    }
+    anyhow::bail!("cannot create a unique staging directory in {}", base.display())
 }
 
 /// Executes one plan. Returns a report; per-item errors are recorded in
@@ -502,7 +575,7 @@ pub fn run_plan(
     let _lock = if dry_run {
         None
     } else {
-        Some(PlanLock::try_acquire(&lock_path(dest, &plan.name))?)
+        Some(acquire_write_locks(dest, &plan.name)?)
     };
     if !dry_run {
         cleanup_stale_staging();
@@ -596,7 +669,7 @@ pub fn run_plan(
         save_state(store.as_ref(), &state)?;
     }
 
-    let providers = build_providers(cfg, plan);
+    let providers = build_providers(cfg, plan, quiet);
     let download_timeout = Duration::from_secs(cfg.download_timeout(plan));
     let mut report = RunReport {
         plan: plan.name.clone(),
@@ -666,12 +739,12 @@ pub fn run_plan(
         'items: for item in provider.items() {
             match item {
                 SourceItem::Error { rel, message, label } => {
+                    let name = record_name(plan, passphrase.as_deref(), &rel);
                     crate::log::warn(
                         "item_failed",
-                        serde_json::json!({"plan": plan.name, "stage": "enumerate", "rel": rel, "error": message}),
+                        serde_json::json!({"plan": plan.name, "stage": "enumerate", "rel": log_rel(plan, &rel, &name), "encrypted": plan.encrypt, "error": message}),
                     );
                     progress.error(&rel, false, &message);
-                    let name = record_name(plan, passphrase.as_deref(), &rel);
                     records.push(Record::error(&label, &rel, &name, &message));
                     report.errors += 1;
                     report.error_details.push(format!("{rel}: {message}"));
@@ -736,13 +809,13 @@ pub fn run_plan(
                                     }
                                 }
                                 Err(e) => {
-                                    crate::log::warn(
-                                        "item_failed",
-                                        serde_json::json!({"plan": plan.name, "stage": "materialize", "rel": file.rel, "error": format!("{e:#}")}),
-                                    );
-                                    progress.error(&file.rel, false, &format!("{e:#}"));
                                     let name =
                                         record_name(plan, passphrase.as_deref(), &file.rel);
+                                    crate::log::warn(
+                                        "item_failed",
+                                        serde_json::json!({"plan": plan.name, "stage": "materialize", "rel": log_rel(plan, &file.rel, &name), "encrypted": plan.encrypt, "error": format!("{e:#}")}),
+                                    );
+                                    progress.error(&file.rel, false, &format!("{e:#}"));
                                     records.push(Record::error(
                                         &file.source_label,
                                         &file.rel,
@@ -830,12 +903,12 @@ pub fn run_plan(
                             records.push(rec);
                         }
                         Err(e) => {
+                            let name = record_name(plan, passphrase.as_deref(), &file.rel);
                             crate::log::warn(
                                 "item_failed",
-                                serde_json::json!({"plan": plan.name, "stage": "store", "rel": file.rel, "error": format!("{e:#}")}),
+                                serde_json::json!({"plan": plan.name, "stage": "store", "rel": log_rel(plan, &file.rel, &name), "encrypted": plan.encrypt, "error": format!("{e:#}")}),
                             );
                             progress.error(&file.rel, file.downloaded, &format!("{e:#}"));
-                            let name = record_name(plan, passphrase.as_deref(), &file.rel);
                             records.push(Record::error(
                                 &file.source_label,
                                 &file.rel,
@@ -963,6 +1036,18 @@ pub fn run_plan(
     );
     progress.finish();
     Ok(report)
+}
+
+/// Path value for structured operational logs: for encrypted plans
+/// the plaintext relative path is personal data, so logs carry the
+/// HMAC object name instead (progress on the user's own terminal
+/// still shows the real path).
+fn log_rel<'a>(plan: &Plan, rel: &'a str, name: &'a str) -> &'a str {
+    if plan.encrypt {
+        name
+    } else {
+        rel
+    }
 }
 
 /// Object name for a record: HMAC hex when encrypted, else the rel path.
@@ -1125,6 +1210,40 @@ fn finish_unchanged(
     }
 }
 
+/// Moves a fully-downloaded staged file into place at `dst`,
+/// atomically where possible (rename within the same filesystem,
+/// which is the common case), falling back to a sibling-temp copy
+/// plus rename across filesystems. A failure before the move never
+/// touches a pre-existing file at `dst`.
+fn move_into_place(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (tmp, mut out) = crate::dest::create_temp_sibling(&parent, ".ripcord-tmp-")?;
+    let result = (|| -> Result<()> {
+        let mut input = std::fs::File::open(src)
+            .with_context(|| format!("cannot read staged file {}", src.display()))?;
+        std::io::copy(&mut input, &mut out)
+            .with_context(|| format!("cannot write {} (staged from {})", dst.display(), src.display()))?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&tmp, dst)
+            .with_context(|| format!("cannot finalize {}", dst.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Restores one run (default: the plan's last run) into `out_dir`,
 /// reporting progress on stderr unless `quiet` (spinner with
 /// `restoring done/total`, the current file and its live
@@ -1201,7 +1320,7 @@ fn restore_plan_inner(
     let mut count = 0usize;
     let mut restored_bytes: u64 = 0;
     let mut problems: Vec<String> = Vec::new();
-    for rec in &records {
+    for (idx, rec) in records.iter().enumerate() {
         if rec.status == Status::Error {
             progress.error(
                 &rec.rel,
@@ -1244,12 +1363,17 @@ fn restore_plan_inner(
                 .with_context(|| format!("decrypting {}", rec.rel))?;
                 let _ = std::fs::remove_file(&tmp);
             } else {
+                // Download to staging first and move into place
+                // only on complete success: a failed/truncated
+                // download never creates or clobbers the output.
+                let tmp = stage.join(format!("restore-{idx}"));
                 progress.download_started(&rel_out, rec.size);
                 store.download_to_progress(
                     &src_key,
-                    &out_path,
+                    &tmp,
                     Some(progress.file_progress_handle()),
                 )?;
+                move_into_place(&tmp, &out_path)?;
             }
             Ok(())
         })();
@@ -1277,7 +1401,7 @@ fn restore_plan_inner(
                                     progress.error(&rel_out, false, &format!("{msg} ({diag})"));
                                     crate::log::warn(
                                         "restore_check_problem",
-                                        serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": "hash_mismatch", "expected_sha256": expected, "actual_sha256": actual}),
+                                        serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": log_rel(plan, &rec.rel, &rec.name), "encrypted": plan.encrypt, "key": src_key, "origin_run": origin_run, "kind": "hash_mismatch", "expected_sha256": expected, "actual_sha256": actual}),
                                     );
                                     problems.push(format!(
                                         "hash mismatch for {} ({diag}): {msg}",
@@ -1289,7 +1413,7 @@ fn restore_plan_inner(
                                     progress.error(&rel_out, false, &format!("{msg} ({diag})"));
                                     crate::log::warn(
                                         "restore_check_problem",
-                                        serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": "cannot_hash_restored", "error": msg.clone()}),
+                                        serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": log_rel(plan, &rec.rel, &rec.name), "encrypted": plan.encrypt, "key": src_key, "origin_run": origin_run, "kind": "cannot_hash_restored", "error": msg.clone()}),
                                     );
                                     problems.push(format!(
                                         "cannot hash restored {} ({diag}): {msg}",
@@ -1303,7 +1427,7 @@ fn restore_plan_inner(
                             progress.error(&rel_out, false, &msg);
                             crate::log::warn(
                                 "restore_check_problem",
-                                serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": "missing_sha256"}),
+                                serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": log_rel(plan, &rec.rel, &rec.name), "encrypted": plan.encrypt, "key": src_key, "origin_run": origin_run, "kind": "missing_sha256"}),
                             );
                             problems.push(format!(
                                 "missing sha256 in manifest for {} ({diag})",
@@ -1332,15 +1456,13 @@ fn restore_plan_inner(
                 };
                 crate::log::warn(
                     "restore_failed",
-                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": kind, "error": msg.clone()}),
+                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": log_rel(plan, &rec.rel, &rec.name), "encrypted": plan.encrypt, "key": src_key, "origin_run": origin_run, "kind": kind, "error": msg.clone()}),
                 );
-                if !plan.encrypt {
-                    // Plain downloads write straight to the output
-                    // path: remove the partial file so it cannot be
-                    // mistaken for a complete restore. (Encrypted
-                    // decryption is atomic via temp+rename.)
-                    let _ = std::fs::remove_file(&out_path);
-                }
+                // Both branches are atomic (plain via staging +
+                // move_into_place, encrypted via temp+rename in
+                // decrypt_file_progress): nothing was written to
+                // out_path on this path, so a pre-existing file
+                // there is preserved untouched.
                 problems.push(format!(
                     "failed to restore {} ({diag}): {msg}",
                     rec.rel
@@ -1596,7 +1718,7 @@ fn deep_verify_records(
             progress.error(&rec.rel, false, &msg);
             crate::log::warn(
                 "deep_verify_problem",
-                serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": key, "origin_run": origin_run, "kind": "missing_sha256"}),
+                serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": log_rel(plan, &rec.rel, &rec.name), "encrypted": plan.encrypt, "key": key, "origin_run": origin_run, "kind": "missing_sha256"}),
             );
             problems.push(format!("missing sha256 in manifest for {} ({diag})", rec.rel));
             continue;
@@ -1628,7 +1750,7 @@ fn deep_verify_records(
                 progress.error(&rec.rel, false, &format!("{msg} ({diag})"));
                 crate::log::warn(
                     "deep_verify_problem",
-                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": key, "origin_run": origin_run, "kind": "hash_mismatch", "expected_sha256": expected, "actual_sha256": actual}),
+                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": log_rel(plan, &rec.rel, &rec.name), "encrypted": plan.encrypt, "key": key, "origin_run": origin_run, "kind": "hash_mismatch", "expected_sha256": expected, "actual_sha256": actual}),
                 );
                 problems.push(format!(
                     "hash mismatch for {} ({diag}): {msg}",
@@ -1640,7 +1762,7 @@ fn deep_verify_records(
                 progress.error(&rec.rel, false, &format!("{msg} ({diag})"));
                 crate::log::warn(
                     "deep_verify_problem",
-                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": key, "origin_run": origin_run, "kind": if second_msg.contains("truncated download") { "truncated_download" } else { "download_or_decrypt_failed" }, "attempts": 2, "first_error": first_msg, "error": second_msg}),
+                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": log_rel(plan, &rec.rel, &rec.name), "encrypted": plan.encrypt, "key": key, "origin_run": origin_run, "kind": if second_msg.contains("truncated download") { "truncated_download" } else { "download_or_decrypt_failed" }, "attempts": 2, "first_error": first_msg, "error": second_msg}),
                 );
                 problems.push(format!(
                     "cannot verify content of {} ({diag}): {msg}",
@@ -1747,7 +1869,16 @@ pub fn select_snapshots_to_keep(
         let mut days_seen: HashSet<String> = HashSet::new();
         let mut days_kept = 0usize;
         for id in snapshots.iter().rev() {
-            let day = &id[..8.min(id.len())];
+            // Only an all-digit 8-byte prefix is a date; anything
+            // else (including multibyte run ids from tampered state)
+            // is its own day key and must never be sliced mid-char.
+            let day: &str = if id.len() >= 8
+                && id.as_bytes()[..8].iter().all(|b| b.is_ascii_digit())
+            {
+                &id[..8]
+            } else {
+                id.as_str()
+            };
             if days_seen.insert(day.to_string()) {
                 days_kept += 1;
                 if days_kept <= keep_daily {
@@ -1789,7 +1920,7 @@ pub fn prune_plan(
     let _lock = if dry_run {
         None
     } else {
-        Some(PlanLock::try_acquire(&lock_path(dest, &plan.name))?)
+        Some(acquire_write_locks(dest, &plan.name)?)
     };
     let store = open_store(dest)?;
     let mut state = load_state(store.as_ref())?;
@@ -1965,6 +2096,19 @@ mod prune_tests {
     }
 
     #[test]
+    fn multibyte_run_ids_do_not_panic() {
+        // Byte index 8 falls inside a multibyte character: date
+        // slicing must not panic on tampered/foreign run ids.
+        let snaps = vec![
+            "20260101T100000-1-0".to_string(),
+            // Byte 8 falls inside the second emoji (bytes 5..9).
+            "a\u{1f600}\u{1f600}-run".to_string(),
+        ];
+        let keep = select_snapshots_to_keep(&snaps, 0, 1);
+        assert!(keep.contains("a\u{1f600}\u{1f600}-run"));
+    }
+
+    #[test]
     fn always_keeps_newest() {
         let snaps = vec!["20260101T100000-1-0".to_string(), "20260102T100000-1-0".to_string()];
         let keep = select_snapshots_to_keep(&snaps, 0, 0);
@@ -2096,6 +2240,34 @@ mod metadata_skip_tests {
     }
 
     #[test]
+    fn log_rel_redacts_plaintext_names_for_encrypted_plans() {
+        let mut plan = test_plan();
+        assert_eq!(log_rel(&plan, "docs/a.txt", "deadbeef"), "docs/a.txt");
+        plan.encrypt = true;
+        assert_eq!(log_rel(&plan, "docs/a.txt", "deadbeef"), "deadbeef");
+    }
+
+    #[test]
+    fn destination_lock_is_shared_across_plans() {
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = Destination::Folder {
+            id: "d".to_string(),
+            path: dir.clone(),
+        };
+        // Same lock path regardless of plan; per-plan paths differ.
+        assert_eq!(destination_lock_path(&dest), destination_lock_path(&dest));
+        assert_ne!(lock_path(&dest, "plan-a"), lock_path(&dest, "plan-b"));
+        // Holding the write locks blocks a second acquisition for a
+        // different plan on the same destination (state.json races).
+        let locks = acquire_write_locks(&dest, "plan-a").unwrap();
+        assert!(acquire_write_locks(&dest, "plan-b").is_err());
+        drop(locks);
+        assert!(acquire_write_locks(&dest, "plan-b").is_ok());
+    }
+
+    #[test]
     fn load_manifest_rejects_path_traversal_records() {
         let dir = std::env::temp_dir()
             .join(format!("ripcord-traversal-test-{}", std::process::id()));
@@ -2150,6 +2322,31 @@ mod metadata_skip_tests {
             ref_key: None,
             downloaded: false,
         }
+    }
+
+    #[test]
+    fn load_manifest_merges_legacy_and_chunks_in_numeric_order() {
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-chunk-merge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FolderStore::new(dir.clone()).unwrap();
+        // Legacy single-file manifest plus appended chunks (a run
+        // interrupted before chunking, resumed by the new code).
+        let legacy = records_to_bytes(&[rec("Files/legacy")]).unwrap();
+        store
+            .put_bytes(&manifest_key("mixed", Mode::Snapshot, false), &legacy)
+            .unwrap();
+        write_manifest_chunk(&store, "mixed", Mode::Snapshot, false, None, 2, &[rec("Files/c2")])
+            .unwrap();
+        write_manifest_chunk(&store, "mixed", Mode::Snapshot, false, None, 9999, &[rec("Files/c9999")])
+            .unwrap();
+        write_manifest_chunk(&store, "mixed", Mode::Snapshot, false, None, 10000, &[rec("Files/c10000")])
+            .unwrap();
+        let loaded = load_manifest(&store, "mixed", Mode::Snapshot, false, None)
+            .unwrap()
+            .expect("merged manifest");
+        let rels: Vec<&str> = loaded.iter().map(|r| r.rel.as_str()).collect();
+        assert_eq!(rels, ["Files/legacy", "Files/c2", "Files/c9999", "Files/c10000"]);
     }
 
     #[test]

@@ -373,12 +373,27 @@ impl Progress {
                 if stop_t.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut io = std::io::stderr().lock();
-                if let Ok(state) = inner_t.lock() {
-                    if state.finished {
-                        break;
+                // Render under the state lock, but write to stderr
+                // only after releasing it: callers of info_line/item
+                // hold the state lock while preparing output, so
+                // holding stderr here and then taking the state lock
+                // would invert the lock order and could deadlock.
+                let (line, finished) = match inner_t.lock() {
+                    Ok(state) => {
+                        if state.finished {
+                            (None, true)
+                        } else {
+                            (Some(render(&state, true)), false)
+                        }
                     }
-                    let _ = write!(io, "\r\x1b[2K{}", render(&state, true));
+                    Err(_) => (None, false),
+                };
+                if finished {
+                    break;
+                }
+                if let Some(line) = line {
+                    let mut io = std::io::stderr().lock();
+                    let _ = write!(io, "\r\x1b[2K{line}");
                     let _ = io.flush();
                 }
             }))
@@ -401,9 +416,15 @@ impl Progress {
         inner.verify_total = total;
         inner.verify_workers = workers;
         inner.verify_counter.store(0, std::sync::atomic::Ordering::Relaxed);
-        if !self.tty {
-            eprintln!("{}", render(&inner, false));
+        let line = if !self.tty {
             inner.last_line_emit = Instant::now();
+            Some(render(&inner, false))
+        } else {
+            None
+        };
+        drop(inner);
+        if let Some(line) = line {
+            eprintln!("{line}");
         }
     }
 
@@ -436,9 +457,15 @@ impl Progress {
         inner.verify_total = 0;
         inner.verify_workers = 0;
         inner.verify_counter.store(0, std::sync::atomic::Ordering::Relaxed);
-        if !self.tty {
-            eprintln!("{}", render(&inner, false));
+        let line = if !self.tty {
             inner.last_line_emit = Instant::now();
+            Some(render(&inner, false))
+        } else {
+            None
+        };
+        drop(inner);
+        if let Some(line) = line {
+            eprintln!("{line}");
         }
     }
 
@@ -472,13 +499,19 @@ impl Progress {
         let mut inner = self.inner.lock().unwrap();
         bump(&mut inner, rel, downloaded, copied_bytes, is_error);
         let is_final = inner.total == Some(inner.done) && inner.done > 0;
-        if !self.tty
+        let line = if !self.tty
             && (is_final
                 || inner.done % 100 == 0
                 || inner.last_line_emit.elapsed() >= Duration::from_secs(10))
         {
-            eprintln!("{}", render(&inner, false));
             inner.last_line_emit = Instant::now();
+            Some(render(&inner, false))
+        } else {
+            None
+        };
+        drop(inner);
+        if let Some(line) = line {
+            eprintln!("{line}");
         }
     }
 
@@ -488,14 +521,24 @@ impl Progress {
         if self.quiet {
             return;
         }
-        let inner = self.inner.lock().unwrap();
+        // Compute the (possibly truncated) line under the state
+        // lock, then release it before taking stderr's lock: the
+        // ticker takes them in the opposite nesting if we are not
+        // careful, which deadlocks.
+        let shown = {
+            let inner = self.inner.lock().unwrap();
+            if self.tty {
+                let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
+                truncate_end(msg, limit)
+            } else {
+                msg.to_string()
+            }
+        };
         let mut io = std::io::stderr().lock();
         if self.tty {
-            let limit = if inner.width > 1 { inner.width - 1 } else { usize::MAX };
-            let shown = truncate_end(msg, limit);
             let _ = write!(io, "\r\x1b[2K{shown}\n");
         } else {
-            let _ = writeln!(io, "{msg}");
+            let _ = writeln!(io, "{shown}");
         }
         let _ = io.flush();
     }
@@ -806,6 +849,34 @@ mod tests {
         assert!(!plain.contains("copied_bytes"), "{plain}");
         let tty_line = render(&inner, true);
         assert!(tty_line.contains("[drive-b2] deep verifying 12/495"), "{tty_line}");
+    }
+
+    #[test]
+    fn concurrent_progress_calls_do_not_deadlock() {
+        // The ticker thread only exists on a TTY (test stderr is not
+        // one), so this exercises the shared-state paths from many
+        // threads; the lock-order fix itself is structural (no
+        // stderr write while holding the state lock).
+        let progress = std::sync::Arc::new(Mutex::new(Progress::new("p", false)));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let progress = std::sync::Arc::clone(&progress);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..200 {
+                    let mut p = progress.lock().unwrap();
+                    p.item(&format!("files/f{t}-{i}"), false, 1, false);
+                    p.info_line(&format!("note {t}-{i}"));
+                    if i % 50 == 0 {
+                        p.error(&format!("files/bad{t}-{i}"), false, "boom");
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Drop (rather than finish()) releases the reporter here.
+        drop(progress);
     }
 
     #[test]

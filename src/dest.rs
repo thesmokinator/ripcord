@@ -296,7 +296,33 @@ impl FolderStore {
 
     fn path(&self, rel: &str) -> Result<PathBuf> {
         ensure_safe_rel(rel)?;
-        safe_join(&self.root, rel)
+        let joined = safe_join(&self.root, rel)?;
+        // Lexical containment is not enough: a symlinked component
+        // inside the destination (file or directory) could redirect
+        // reads/writes/deletes outside the root. ripcord only ever
+        // creates regular files and directories below the root, so
+        // refuse to traverse any symlinked component within it.
+        // (The root itself is chosen by the operator and may be a
+        // symlink to a NAS mount; ancestors above it are not ours
+        // to police.)
+        if let Ok(rel_path) = joined.strip_prefix(&self.root) {
+            let mut cur = self.root.clone();
+            for component in rel_path.components() {
+                let std::path::Component::Normal(part) = component else {
+                    continue;
+                };
+                cur.push(part);
+                if let Ok(md) = std::fs::symlink_metadata(&cur) {
+                    if md.file_type().is_symlink() {
+                        bail!(
+                            "refusing to follow symlinked destination path {}",
+                            joined.display()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(joined)
     }
 }
 
@@ -781,6 +807,33 @@ mod tests {
         store.download_to_progress("big.bin", &dest, Some(cb)).unwrap();
         assert_eq!(seen.load(AtomicOrdering::Relaxed), payload.len() as u64);
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_store_refuses_symlink_escapes() {
+        let root = tempdir("symlinkescape");
+        let store = FolderStore::new(root.clone()).unwrap();
+        let outside_dir = std::env::temp_dir()
+            .join(format!("ripcord-dest-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        // A symlink to a file outside the root must not be read or
+        // written through.
+        std::os::unix::fs::symlink(&outside_file, root.join("link.txt")).unwrap();
+        assert!(store.get_bytes("link.txt").is_err());
+        assert!(store.put_bytes("link.txt", b"pwned").is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"secret");
+
+        // A symlinked directory component must not be traversed.
+        std::os::unix::fs::symlink(&outside_dir, root.join("dirlink")).unwrap();
+        assert!(store.put_bytes("dirlink/new.txt", b"pwned").is_err());
+        assert!(!outside_dir.join("new.txt").exists());
+        assert!(store.delete("dirlink/secret.txt").is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"secret");
     }
 
     #[test]

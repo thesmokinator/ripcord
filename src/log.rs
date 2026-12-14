@@ -4,7 +4,10 @@
 //! upload failures such as broken pipes): one JSON object per line with
 //! timestamp, level, event name, and structured fields. It must never
 //! contain credentials: callers only pass operational metadata
-//! (operation, key, attempt, timings, error messages).
+//! (operation, key, attempt, timings, error messages). For encrypted
+//! plans callers log HMAC object names instead of plaintext paths.
+//! The log directory and file are created owner-only (0700/0600) on
+//! Unix because they can contain personal file paths.
 //!
 //! - Location: `~/Library/Logs/ripcord/ripcord.log` on macOS
 //!   (XDG state dir elsewhere), overridable via `RIPCORD_LOG_DIR` or
@@ -67,11 +70,43 @@ fn default_log_dir() -> PathBuf {
     }
 }
 
+/// Opens (creating if needed) the log file owner-only on Unix:
+/// logs can contain personal file paths, so they must not be
+/// readable by other local users under a permissive umask.
+fn open_log_file(path: &Path) -> Option<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(file)
+}
+
 fn open_state(path: PathBuf) -> Option<LogState> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::create_dir_all(parent).ok()?;
+            let _ = std::fs::set_permissions(
+                parent,
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent).ok()?;
+        }
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+    let file = open_log_file(&path)?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     Some(LogState { file: Some(file), path, size, max_bytes: MAX_BYTES })
 }
@@ -87,12 +122,12 @@ fn rotate(state: &mut LogState) {
     let _ = std::fs::remove_file(backup_path(&state.path, 2));
     let _ = std::fs::rename(backup_path(&state.path, 1), backup_path(&state.path, 2));
     let _ = std::fs::rename(&state.path, backup_path(&state.path, 1));
-    match std::fs::OpenOptions::new().create(true).append(true).open(&state.path) {
-        Ok(f) => {
+    match open_log_file(&state.path) {
+        Some(f) => {
             state.file = Some(f);
             state.size = 0;
         }
-        Err(_) => {
+        None => {
             state.size = 0;
         }
     }
@@ -232,5 +267,16 @@ mod tests {
         std::env::remove_var("RIPCORD_S3_DEBUG");
         let text3 = std::fs::read_to_string(dir.join("ripcord.log")).unwrap();
         assert!(text3.contains("shown"), "{text3}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700, "log dir must be owner-only");
+            let file_mode = std::fs::metadata(dir.join("ripcord.log"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(file_mode & 0o777, 0o600, "log file must be owner-only");
+        }
     }
 }

@@ -235,6 +235,22 @@ fn signing_key(secret: &str, date: &str, region: &str) -> Vec<u8> {
     hmac(&k_service, b"aws4_request")
 }
 
+/// Canonical query string per SigV4: encode each key/value, then
+/// sort by the encoded pair (sorting raw values first gives a
+/// different order whenever encoding changes the leading byte).
+fn canonical_query_string(query: &[(String, String)]) -> String {
+    let mut encoded: Vec<(String, String)> = query
+        .iter()
+        .map(|(k, v)| (uri_encode_segment(k), uri_encode_segment(v)))
+        .collect();
+    encoded.sort();
+    encoded
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Builds the `Authorization` header value for a signed request.
 ///
 /// `headers` must be `(name, value)` pairs with lowercase names, already
@@ -253,13 +269,7 @@ pub fn authorization_header(
     amz_date: &str,
     date_stamp: &str,
 ) -> String {
-    let mut sorted_query: Vec<(String, String)> = query.to_vec();
-    sorted_query.sort();
-    let canonical_query = sorted_query
-        .iter()
-        .map(|(k, v)| format!("{}={}", uri_encode_segment(k), uri_encode_segment(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_query = canonical_query_string(query);
     let mut sorted_headers: Vec<(String, String)> = headers.to_vec();
     sorted_headers.sort();
     let canonical_headers = sorted_headers
@@ -281,7 +291,11 @@ pub fn authorization_header(
 }
 
 /// An S3 client bound to one bucket.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually to redact credentials: the
+/// derived form would print `access_key`, `secret_key` and any
+/// session token if the client were ever logged accidentally.
+#[derive(Clone)]
 pub struct S3Client {
     /// Base endpoint without trailing slash, e.g. `https://s3.eu-central-1.amazonaws.com`.
     pub endpoint: String,
@@ -304,6 +318,19 @@ pub struct S3Client {
     pub agent: ureq::Agent,
 }
 
+impl std::fmt::Debug for S3Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Client")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("credentials", &"<redacted>")
+            .field("server_side_encryption", &self.server_side_encryption)
+            .finish()
+    }
+}
+
 /// Parallel part-upload worker count from
 /// `RIPCORD_S3_UPLOAD_WORKERS` (default 4, clamp 1..=16).
 fn upload_workers() -> usize {
@@ -323,7 +350,11 @@ pub(crate) struct ResumeState {
     pub upload_id: String,
     /// Part size in bytes.
     pub part_size: u64,
-    /// Source fingerprint (size:mtime-secs) this state belongs to.
+    /// Source fingerprint (size:mtime-secs:content-sha256) this
+    /// state belongs to. The content hash is essential: size+mtime
+    /// alone collide for same-size edits within one second (or with
+    /// a preserved timestamp) and would silently mix parts from two
+    /// different file versions into one resumed upload.
     pub fingerprint: String,
     /// Unix seconds when the upload was created.
     pub created_unix: u64,
@@ -340,13 +371,63 @@ pub struct ResumeSpec {
 }
 
 fn persist_resume_state(path: &Path, state: &ResumeState) -> Result<()> {
+    use std::io::Write as _;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string(state)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let (tmp, mut f) = crate::dest::create_temp_sibling(&parent, ".ripcord-resume-")?;
+    let result = (|| -> Result<()> {
+        f.write_all(serde_json::to_string(state)?.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Resume identity of a source file: size, mtime (seconds) and the
+/// SHA-256 of its content (see `ResumeState::fingerprint`).
+fn resume_fingerprint(size: u64, mtime_secs: u64, content_sha256: &str) -> String {
+    format!("{size}:{mtime_secs}:{content_sha256}")
+}
+
+/// Whether server-reported resumed parts are consistent with a
+/// `part_size` multipart layout of a single file version: strictly
+/// increasing part numbers ≥ 1, every part except the last exactly
+/// `part_size`, and the last between 1 and `part_size` bytes. An
+/// empty list is plausible (nothing uploaded yet).
+fn resumed_parts_plausible(parts: &[(u64, String, u64)], part_size: u64) -> bool {
+    if parts.is_empty() {
+        return true;
+    }
+    let mut sorted: Vec<(u64, u64)> = parts.iter().map(|(n, _, s)| (*n, *s)).collect();
+    sorted.sort_by_key(|(n, _)| *n);
+    if sorted.iter().any(|(n, _)| *n == 0) {
+        return false;
+    }
+    if sorted.windows(2).any(|w| w[1].0 <= w[0].0) {
+        return false;
+    }
+    let last = sorted.len() - 1;
+    for (i, (_, size)) in sorted.iter().enumerate() {
+        if i < last {
+            if *size != part_size {
+                return false;
+            }
+        } else if *size == 0 || *size > part_size {
+            return false;
+        }
+    }
+    true
 }
 
 fn now_unix() -> u64 {
@@ -423,7 +504,7 @@ impl MultipartUpload {
                         && st.key == key
                     {
                         match client.list_parts(key, &st.upload_id) {
-                            Ok(server_parts) => {
+                            Ok(server_parts) if resumed_parts_plausible(&server_parts, part_size) => {
                                 for (n, etag, _size) in server_parts {
                                     skip_parts.insert(n);
                                     resumed_parts.push((n, etag));
@@ -431,7 +512,10 @@ impl MultipartUpload {
                                 upload_id_opt = Some(st.upload_id.clone());
                                 state_arc = Some(std::sync::Arc::new(std::sync::Mutex::new(st)));
                             }
-                            Err(_) => {
+                            // Server state implausible for this part
+                            // layout (mixed versions) or gone: discard
+                            // the old upload below and start fresh.
+                            _ => {
                                 // Upload expired/gone server-side: discard it.
                                 let _ = client.request(
                                     "DELETE", key,
@@ -885,25 +969,45 @@ impl S3Client {
     /// Lists parts of an in-progress multipart upload:
     /// `(part_number, etag, size)` triples in server order.
     pub fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<(u64, String, u64)>> {
-        let resp = self.request(
-            "GET", key,
-            &[("uploadId".to_string(), upload_id.to_string())],
-            &[], &sha256_hex(b""), None, None,
-        )?;
-        let xml = resp.into_string().unwrap_or_default();
+        // ListParts is paginated (1000 parts per page by default):
+        // follow IsTruncated/NextPartNumberMarker until exhausted.
         let mut out = Vec::new();
-        for segment in xml.split("<Part>") {
-            let Some(number) = extract_first(segment, "PartNumber")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            else {
-                continue;
-            };
-            let etag = extract_first(segment, "ETag").unwrap_or_default();
-            let size = extract_first(segment, "Size")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            out.push((number, etag, size));
+        let mut marker: Option<String> = None;
+        loop {
+            let mut query = vec![("uploadId".to_string(), upload_id.to_string())];
+            if let Some(m) = &marker {
+                query.push(("part-number-marker".to_string(), m.clone()));
+            }
+            let resp = self.request("GET", key, &query, &[], &sha256_hex(b""), None, None)?;
+            let xml = resp.into_string().unwrap_or_default();
+            for segment in xml.split("<Part>") {
+                let Some(number) = extract_first(segment, "PartNumber")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let etag = extract_first(segment, "ETag").unwrap_or_default();
+                let size = extract_first(segment, "Size")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                out.push((number, etag, size));
+            }
+            let truncated = extract_first(&xml, "IsTruncated")
+                .map(|v| v.trim() == "true")
+                .unwrap_or(false);
+            if !truncated {
+                break;
+            }
+            let next = extract_first(&xml, "NextPartNumberMarker")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            match next {
+                Some(m) if marker.as_deref() != Some(m.as_str()) => marker = Some(m),
+                _ => anyhow::bail!("S3 ListParts for {key} is truncated but has no usable NextPartNumberMarker"),
+            }
         }
+        out.sort_by_key(|(n, _, _)| *n);
+        out.dedup_by_key(|(n, _, _)| *n);
         Ok(out)
     }
 
@@ -954,7 +1058,11 @@ impl S3Client {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let fingerprint = format!("{size}:{mtime_secs}");
+            // Content hash in the fingerprint: a same-size edit
+            // within the same second (or with a preserved timestamp)
+            // must never resume parts of the previous version.
+            let content_sha256 = sha256_file(local_path)?;
+            let fingerprint = resume_fingerprint(size, mtime_secs, &content_sha256);
             let resume = self.resume_path_for(&key, &fingerprint);
             let mut session = MultipartUpload::new(
                 self.clone(), &key, &extra, part_size, progress, Some(resume),
@@ -1007,8 +1115,11 @@ impl S3Client {
                 Ok(Some(buf))
             }
             Err(e) => {
+                // Match the HTTP status specifically (as head_size
+                // does): an error body merely mentioning "404" must
+                // not be mistaken for a missing object.
                 let msg = format!("{e:#}");
-                if msg.contains("404") {
+                if msg.contains("HTTP 404") {
                     Ok(None)
                 } else {
                     Err(e)
@@ -1229,6 +1340,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canonical_query_sorts_by_encoded_key() {
+        // SigV4 sorts by the URI-encoded key/value: DEL (0x7F)
+        // encodes to %7F, which sorts before '~' (0x7E) once encoded,
+        // the opposite of the raw-byte order.
+        let q = canonical_query_string(&[
+            ("a~".to_string(), "1".to_string()),
+            ("a\u{7f}".to_string(), "2".to_string()),
+        ]);
+        assert_eq!(q, "a%7F=2&a~=1");
+    }
+
+    #[test]
+    fn get_bytes_does_not_treat_error_body_mentioning_404_as_missing() {
+        let (port, server) = serve_once_status(
+            403,
+            "Forbidden",
+            "<?xml version=\"1.0\"?><Error><Message>requested 404 records are forbidden</Message></Error>",
+        );
+        let mut client = dummy_client();
+        client.endpoint = format!("http://127.0.0.1:{port}");
+        let err = client.get_bytes("some/key").unwrap_err();
+        server.join().unwrap();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    #[test]
     fn uri_encoding() {
         assert_eq!(uri_encode_key("a/b c/d+e.pdf"), "a/b%20c/d%2Be.pdf");
         assert_eq!(uri_encode_segment("backet"), "backet");
@@ -1414,6 +1551,14 @@ mod tests {
     /// given body (and a correct Content-Length). Returns the port
     /// and the server thread handle.
     fn serve_once(body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+        serve_once_status(200, "OK", body)
+    }
+
+    fn serve_once_status(
+        status: u16,
+        reason: &'static str,
+        body: &'static str,
+    ) -> (u16, std::thread::JoinHandle<()>) {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1430,7 +1575,7 @@ mod tests {
                 received.extend_from_slice(&buf[..n]);
             }
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -1464,6 +1609,93 @@ mod tests {
         client.endpoint = format!("http://127.0.0.1:{port}");
         client.copy("src.bin", "dst.bin").unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn resume_fingerprint_includes_content_hash() {
+        assert_eq!(
+            resume_fingerprint(123, 45, "abc123"),
+            "123:45:abc123"
+        );
+        // Same size+mtime, different content -> different fingerprint.
+        assert_ne!(
+            resume_fingerprint(123, 45, "abc123"),
+            resume_fingerprint(123, 45, "def456")
+        );
+    }
+
+    #[test]
+    fn resumed_parts_plausible_checks_sizes_and_order() {
+        let p = |n: u64, s: u64| (n, "etag".to_string(), s);
+        assert!(resumed_parts_plausible(&[], 100));
+        assert!(resumed_parts_plausible(&[p(1, 100)], 100));
+        assert!(resumed_parts_plausible(&[p(1, 100), p(2, 100), p(3, 40)], 100));
+        // Non-final part with wrong size: mixed versions/layouts.
+        assert!(!resumed_parts_plausible(&[p(1, 50), p(2, 100)], 100));
+        // Oversized or zero part.
+        assert!(!resumed_parts_plausible(&[p(1, 101)], 100));
+        assert!(!resumed_parts_plausible(&[p(1, 100), p(2, 0)], 100));
+        // Duplicate / zero part numbers.
+        assert!(!resumed_parts_plausible(&[p(1, 100), p(1, 100)], 100));
+        assert!(!resumed_parts_plausible(&[p(0, 100)], 100));
+    }
+
+    #[test]
+    fn list_parts_follows_pagination() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let mut received = Vec::new();
+                while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buf[..n]);
+                }
+                let req = String::from_utf8_lossy(&received).to_string();
+                let body = if req.contains("part-number-marker") {
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListPartsResult><Bucket>b</Bucket><Key>k</Key><UploadId>u</UploadId><IsTruncated>false</IsTruncated><Part><PartNumber>2</PartNumber><ETag>\"e2\"</ETag><Size>50</Size></Part></ListPartsResult>"
+                } else {
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListPartsResult><Bucket>b</Bucket><Key>k</Key><UploadId>u</UploadId><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><ETag>\"e1\"</ETag><Size>100</Size></Part></ListPartsResult>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                drop(stream);
+            }
+        });
+        let mut client = dummy_client();
+        client.endpoint = format!("http://127.0.0.1:{port}");
+        let parts = client.list_parts("k", "u").unwrap();
+        // Assert before joining: against a non-paginating client the
+        // server thread is still blocked on the second accept.
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[0], (1, "\"e1\"".to_string(), 100));
+        assert_eq!(parts[1], (2, "\"e2\"".to_string(), 50));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn debug_output_redacts_credentials() {
+        let mut client = dummy_client();
+        client.access_key = "AKIA-ACCESS-KEY-VALUE".to_string();
+        client.secret_key = "SUPER-SECRET-KEY-VALUE".to_string();
+        client.session_token = Some("SESSION-TOKEN-VALUE".to_string());
+        let debugged = format!("{client:?}");
+        assert!(!debugged.contains("SUPER-SECRET-KEY-VALUE"), "{debugged}");
+        assert!(!debugged.contains("SESSION-TOKEN-VALUE"), "{debugged}");
+        assert!(!debugged.contains("AKIA-ACCESS-KEY-VALUE"), "{debugged}");
+        assert!(debugged.contains("127.0.0.1:9"), "{debugged}");
     }
 
     fn dummy_client() -> S3Client {

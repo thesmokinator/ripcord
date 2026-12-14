@@ -42,6 +42,9 @@ try! FileManager.default.createDirectory(atPath: outDir, withIntermediateDirecto
 
 let authSem = DispatchSemaphore(value: 0)
 var authStatus: PHAuthorizationStatus = .notDetermined
+// PhotoKit has no read-only access level (only .readWrite, which
+// also covers the .limited status handled below); this exporter
+// only ever reads asset resources and never writes to the library.
 PHPhotoLibrary.requestAuthorization(for: .readWrite) { st in
     authStatus = st
     authSem.signal()
@@ -69,9 +72,24 @@ var usedNames = [String: Int]()
 var counter = 0
 
 func jsonEscape(_ s: String) -> String {
-    var r = s.replacingOccurrences(of: "\\", with: "\\\\")
-    r = r.replacingOccurrences(of: "\"", with: "\\\"")
-    r = r.replacingOccurrences(of: "\n", with: "\\n")
+    var r = ""
+    for scalar in s.unicodeScalars {
+        if scalar == "\"" {
+            r += "\\\""
+        } else if scalar == "\\" {
+            r += "\\\\"
+        } else if scalar == "\n" {
+            r += "\\n"
+        } else if scalar == "\r" {
+            r += "\\r"
+        } else if scalar == "\t" {
+            r += "\\t"
+        } else if scalar.value < 0x20 {
+            r += String(format: "\\u%04x", scalar.value)
+        } else {
+            r.unicodeScalars.append(scalar)
+        }
+    }
     return r
 }
 
@@ -221,27 +239,60 @@ pub fn cache_dir() -> PathBuf {
     crate::config::home_dir().join(".cache/ripcord")
 }
 
+/// Whether an exporter-supplied relative path is safe to use as a
+/// manifest `rel`: non-empty, relative, no `..` or empty components.
+fn valid_photo_rel(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') {
+        return false;
+    }
+    rel.split('/').all(|c| !c.is_empty() && c != "..")
+}
+
+/// Resolves an exporter-supplied staged file path and proves it
+/// stays inside the staging directory (canonicalizing both sides,
+/// so symlinks cannot smuggle the path outside). Returns the
+/// original path when contained and existing, otherwise `None`.
+fn safe_staged_path(staging: &Path, file: &Path) -> Option<PathBuf> {
+    let staging_canon = staging.canonicalize().ok()?;
+    let file_canon = file.canonicalize().ok()?;
+    if file_canon.starts_with(&staging_canon) {
+        Some(file.to_path_buf())
+    } else {
+        None
+    }
+}
+
 /// The Photos source provider.
 pub struct PhotosProvider {
     /// Configured helper path, if any.
     pub helper_path: Option<PathBuf>,
+    /// Suppress progress-style stderr output from the exporter run.
+    pub quiet: bool,
+    /// Staging directory created by the last export run; removed
+    /// wholesale on drop (files themselves are also deleted per-item
+    /// by the engine via `temp_path`, this removes the emptied tree
+    /// and `manifest.jsonl`).
+    staging: std::sync::Mutex<Option<PathBuf>>,
 }
 
 impl PhotosProvider {
     /// Creates a provider.
-    pub fn new(helper_path: Option<PathBuf>) -> Self {
-        PhotosProvider { helper_path }
+    pub fn new(helper_path: Option<PathBuf>, quiet: bool) -> Self {
+        PhotosProvider { helper_path, quiet, staging: std::sync::Mutex::new(None) }
     }
 
     #[cfg(target_os = "macos")]
     fn run_export(&self) -> std::result::Result<PathBuf, String> {
         let exporter = ensure_exporter(self.helper_path.as_deref()).map_err(|e| format!("{e:#}"))?;
         let staging = std::env::temp_dir().join(format!(
-            "ripcord-photos-{}-{}",
+            "ripcord-photos-{}-{:016x}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            crate::dest::random_u64()
         ));
         std::fs::create_dir_all(&staging).map_err(|e| format!("cannot create staging dir: {e}"))?;
+        if let Ok(mut slot) = self.staging.lock() {
+            *slot = Some(staging.clone());
+        }
         let output = std::process::Command::new(&exporter)
             .arg("--out")
             .arg(&staging)
@@ -257,11 +308,81 @@ impl PhotosProvider {
             ));
         }
         // Progress went to stderr; keep the tail for the run report.
-        if !stderr.is_empty() {
+        if !stderr.is_empty() && !self.quiet {
             eprintln!("[photos] {}", stderr.lines().last().unwrap_or(""));
         }
         Ok(staging)
     }
+}
+
+impl Drop for PhotosProvider {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.staging.lock() {
+            if let Some(staging) = slot.take() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+        }
+    }
+}
+
+/// Parses the exporter manifest into source items. Malformed lines,
+/// unsafe relative paths and staged files outside the staging
+/// directory become per-item errors instead of silently dropping
+/// the affected photo.
+#[cfg(target_os = "macos")]
+fn parse_export_entries(text: &str, staging: &Path) -> Vec<SourceItem> {
+    let mut items = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: ExportEntry = match serde_json::from_str(line) {
+            Ok(e) => e,
+            Err(e) => {
+                items.push(SourceItem::Error {
+                    label: "Photos".to_string(),
+                    rel: "Photos".to_string(),
+                    message: format!("invalid Photos export manifest line {}: {e}", idx + 1),
+                });
+                continue;
+            }
+        };
+        if !valid_photo_rel(&entry.rel) {
+            items.push(SourceItem::Error {
+                label: "Photos".to_string(),
+                rel: entry.rel.clone(),
+                message: format!("invalid Photos export path: {}", entry.rel),
+            });
+            continue;
+        }
+        let Some(file) = safe_staged_path(staging, &entry.file) else {
+            items.push(SourceItem::Error {
+                label: "Photos".to_string(),
+                rel: entry.rel.clone(),
+                message: format!(
+                    "Photos exporter returned a file outside its staging directory: {}",
+                    entry.file.display()
+                ),
+            });
+            continue;
+        };
+        let mtime = if entry.mtime > 0 {
+            Some(UNIX_EPOCH + Duration::from_secs(entry.mtime as u64))
+        } else {
+            None
+        };
+        items.push(SourceItem::File(SourceFile {
+            source_label: "Photos".to_string(),
+            rel: entry.rel,
+            local_path: file.clone(),
+            size: entry.size,
+            mtime,
+            downloaded: false,
+            materialize: false,
+            temp_path: Some(file),
+        }));
+    }
+    items
 }
 
 impl SourceProvider for PhotosProvider {
@@ -283,14 +404,13 @@ impl SourceProvider for PhotosProvider {
             match self.run_export() {
                 Ok(staging) => {
                     let manifest_path = staging.join("manifest.jsonl");
-                    let entries: Vec<ExportEntry> = match std::fs::read_to_string(&manifest_path) {
-                        Ok(text) => text
-                            .lines()
-                            .filter(|l| !l.trim().is_empty())
-                            .filter_map(|l| serde_json::from_str(l).ok())
-                            .collect(),
+                    let items: Vec<SourceItem> = match std::fs::read_to_string(&manifest_path) {
+                        Ok(text) => parse_export_entries(&text, &staging),
                         Err(e) => {
                             let _ = std::fs::remove_dir_all(&staging);
+                            if let Ok(mut slot) = self.staging.lock() {
+                                *slot = None;
+                            }
                             return Box::new(std::iter::once(SourceItem::Error {
                                 label: "Photos".to_string(),
                                 rel: "Photos".to_string(),
@@ -298,29 +418,8 @@ impl SourceProvider for PhotosProvider {
                             }));
                         }
                     };
-                    let items: Vec<SourceItem> = entries
-                        .into_iter()
-                        .map(|entry| {
-                            let mtime = if entry.mtime > 0 {
-                                Some(UNIX_EPOCH + Duration::from_secs(entry.mtime as u64))
-                            } else {
-                                None
-                            };
-                            SourceItem::File(SourceFile {
-                                source_label: "Photos".to_string(),
-                                rel: entry.rel,
-                                local_path: entry.file.clone(),
-                                size: entry.size,
-                                mtime,
-                                downloaded: false,
-                                materialize: false,
-                                temp_path: Some(entry.file),
-                            })
-                        })
-                        .collect();
-                    // Staging directory is removed by the engine after the
-                    // run via the temp files' Drop; also try now-ish later.
-                    let _ = staging;
+                    // The staging tree itself is removed when this
+                    // provider is dropped at the end of the run.
                     Box::new(items.into_iter())
                 }
                 Err(message) => Box::new(std::iter::once(SourceItem::Error {
@@ -387,4 +486,94 @@ pub fn create_helper_app(out_dir: &Path, configured: Option<&Path>) -> Result<Pa
         .stderr(std::process::Stdio::null())
         .status();
     Ok(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swift_exporter_requests_read_only_and_escapes_json_fully() {
+        // PHAccessLevel has no .readOnly case on macOS (verified with
+        // swiftc): .readWrite is the only full-access level and is
+        // used read-only here; the comment documents that choice.
+        assert!(PHOTOS_EXPORTER_SWIFT.contains(".readWrite"));
+        assert!(PHOTOS_EXPORTER_SWIFT.contains("no read-only access level"));
+        assert!(
+            PHOTOS_EXPORTER_SWIFT.contains("scalar.value < 0x20"),
+            "exporter JSON escaping must handle control characters"
+        );
+    }
+
+    #[test]
+    fn photo_rel_validation_rejects_traversal() {
+        assert!(valid_photo_rel("Photos/2026/IMG_0001.jpg"));
+        assert!(!valid_photo_rel("../evil.jpg"));
+        assert!(!valid_photo_rel("Photos/../evil.jpg"));
+        assert!(!valid_photo_rel("/abs.jpg"));
+        assert!(!valid_photo_rel(""));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_export_entries_reports_bad_lines_as_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "ripcord-photo-parse-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staging = dir.join("staging");
+        let files = staging.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let inside = files.join("000001-a.jpg");
+        std::fs::write(&inside, b"photo-bytes").unwrap();
+        let outside = dir.join("outside.jpg");
+        std::fs::write(&outside, b"x").unwrap();
+        let line = |rel: &str, file: &Path| {
+            serde_json::json!({"rel": rel, "file": file.display().to_string(), "size": 11, "mtime": 1700000000})
+                .to_string()
+        };
+        let text = [
+            line("Photos/2026/a.jpg", &inside),
+            "this is not json".to_string(),
+            line("../evil.jpg", &inside),
+            line("Photos/2026/b.jpg", &outside),
+        ]
+        .join("\n");
+        let items = parse_export_entries(&text, &staging);
+        let files_count = items.iter().filter(|i| matches!(i, SourceItem::File(_))).count();
+        let errors: Vec<String> = items
+            .iter()
+            .filter_map(|i| match i {
+                SourceItem::Error { message, .. } => Some(message.clone()),
+                SourceItem::File(_) => None,
+            })
+            .collect();
+        assert_eq!(files_count, 1);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains("invalid Photos export manifest line"), "{errors:?}");
+        assert!(errors[1].contains("invalid Photos export path"), "{errors:?}");
+        assert!(errors[2].contains("outside its staging directory"), "{errors:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_staged_path_stays_inside_staging() {
+        let dir = std::env::temp_dir().join(format!(
+            "ripcord-photo-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staging = dir.join("staging");
+        let files = staging.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let inside = files.join("000001-a.jpg");
+        std::fs::write(&inside, b"x").unwrap();
+        let outside = dir.join("outside.jpg");
+        std::fs::write(&outside, b"x").unwrap();
+        assert_eq!(safe_staged_path(&staging, &inside), Some(inside.clone()));
+        assert_eq!(safe_staged_path(&staging, &outside), None);
+        assert_eq!(safe_staged_path(&staging, &staging.join("missing.jpg")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

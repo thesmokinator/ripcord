@@ -36,7 +36,7 @@ fn cfg_with_plan(dest_path: PathBuf, src: PathBuf, mode: Mode, encrypt: bool, pa
             evict_after_copy: None,
             download_timeout_secs: None,
         }],
-        sources: vec![FolderSource { id: "docs".to_string(), path: src }],
+        sources: vec![FolderSource { id: "docs".to_string(), kind: None, path: src }],
         settings: Settings::default(),
     }
 }
@@ -429,6 +429,123 @@ fn restore_rejects_tampered_manifest_traversal() {
     let err = restore_plan(&cfg, &plan, &out, None, None, true, false).unwrap_err();
     assert!(format!("{err:#}").contains("invalid manifest path"), "{err:#}");
     assert!(!root.join("evil.txt").exists(), "restore escaped its output directory");
+}
+
+#[test]
+fn restore_kit_restores_snapshot_with_reused_refs() {
+    std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
+    // Needs the real `age` CLI (the kit shells out to it); skip when
+    // absent. CI installs age on both runners.
+    let real_age = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("age"))
+            .find(|p| p.exists())
+    });
+    let Some(real_age) = real_age else {
+        return;
+    };
+
+    use ripcord::manifest::{records_to_bytes, Record, Status};
+    let root = temp_root("restorekit");
+    let dest = root.join("backup");
+    let run1 = dest.join("run1111");
+    let run2 = dest.join("run2222");
+    std::fs::create_dir_all(run1.join("data")).unwrap();
+    std::fs::create_dir_all(run2.join("data")).unwrap();
+    let pass = "kit-test-passphrase";
+    let name_a = ripcord::encrypt::encrypted_name(pass, std::path::Path::new("docs/a.txt"));
+    let name_b = ripcord::encrypt::encrypted_name(pass, std::path::Path::new("docs/b.txt"));
+    let plain_a = root.join("plain-a.txt");
+    let plain_b = root.join("plain-b.txt");
+    std::fs::write(&plain_a, "content-a").unwrap();
+    std::fs::write(&plain_b, "content-b").unwrap();
+    // Object A only exists under run1 (snapshot reuse on object
+    // stores); object B lives in run2.
+    ripcord::encrypt::encrypt_file(pass, &plain_a, &run1.join("data").join(&name_a)).unwrap();
+    ripcord::encrypt::encrypt_file(pass, &plain_b, &run2.join("data").join(&name_b)).unwrap();
+    let rec = |str_name: &str, name: &str, status: Status, ref_key: Option<String>| Record {
+        source: "docs".to_string(),
+        rel: format!("docs/{str_name}"),
+        name: name.to_string(),
+        size: 9,
+        sha256: None,
+        mtime: None,
+        status,
+        error: None,
+        ref_key,
+        downloaded: false,
+    };
+    let records = vec![
+        rec("a.txt", &name_a, Status::Reused, Some(format!("run1111/data/{name_a}"))),
+        rec("b.txt", &name_b, Status::Copied, None),
+        // Tampered entry: traversal must be refused by the kit.
+        Record {
+            rel: "../evil.txt".to_string(),
+            name: name_b.clone(),
+            ..rec("b.txt", &name_b, Status::Copied, None)
+        },
+    ];
+    let manifest_bytes = records_to_bytes(&records).unwrap();
+    let enc_manifest = ripcord::encrypt::encrypt_bytes(pass, &manifest_bytes).unwrap();
+    std::fs::write(run2.join("manifest.part-0000.jsonl.age"), enc_manifest).unwrap();
+    ripcord::encrypt::write_restore_kit(&run2).unwrap();
+
+    // The kit prompts for the passphrase on a TTY (age has no
+    // passphrase-file mode for decryption), so drive it under a pty
+    // with a small Python harness that answers each prompt.
+    let _ = real_age;
+    let driver = root.join("drive-kit.py");
+    // pty.fork (not openpty+Popen): the child needs the pty as its
+    // *controlling* terminal, because the kit's python heredoc
+    // means age inherits a non-TTY stdin and falls back to /dev/tty.
+    std::fs::write(
+        &driver,
+        r##"import os, pty, select, sys
+cmd = [sys.argv[1], sys.argv[2]]
+pw = sys.argv[3]
+pid, master = pty.fork()
+if pid == 0:
+    os.execv(cmd[0], cmd)
+while True:
+    rl, _, _ = select.select([master], [], [], 180)
+    if not rl:
+        os.kill(pid, 9)
+        sys.exit(124)
+    try:
+        data = os.read(master, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    if b"Enter passphrase" in data:
+        os.write(master, (pw + "\n").encode())
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+"##,
+    )
+    .unwrap();
+
+    let out = root.join("restored");
+    let output = std::process::Command::new("python3")
+        .arg(&driver)
+        .arg(run2.join("restore.sh"))
+        .arg(&out)
+        .arg(pass)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "tampered entry must fail the kit: {stderr}");
+    assert!(stderr.contains("unsafe path"), "stderr was: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(out.join("docs/a.txt")).unwrap(),
+        "content-a",
+        "reused object via ref was not restored: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(out.join("docs/b.txt")).unwrap(), "content-b");
+    assert!(!root.join("evil.txt").exists(), "kit wrote outside the output directory");
 }
 
 #[test]

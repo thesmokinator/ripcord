@@ -25,7 +25,23 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Install age (restore-kit test, Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y age
+      - name: Install age (restore-kit test, macOS)
+        if: runner.os == 'macOS'
+        run: brew install age
       - name: Test
         run: cargo test --locked
       - name: Clippy (warnings denied)
         run: cargo clippy --locked --all-targets -- -D warnings
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      - name: Audit dependencies (RustSec advisories)
+        run: cargo audit

@@ -213,12 +213,28 @@ fn real_main() -> Result<std::process::ExitCode> {
                 let name = plan.as_deref().context("specify --plan <name> or --all")?;
                 vec![cfg.plan(name).with_context(|| format!("unknown plan '{name}'"))?]
             };
+            let multiple = plans.len() > 1;
             let mut reports = Vec::new();
             let mut any_errors = false;
+            let mut first_error: Option<anyhow::Error> = None;
             for p in plans {
-                let report = run::run_plan(&cfg, p, *dry_run, *resume, cli.quiet)?;
-                any_errors |= report.errors > 0;
-                reports.push(report);
+                match run::run_plan(&cfg, p, *dry_run, *resume, cli.quiet) {
+                    Ok(report) => {
+                        any_errors |= report.errors > 0;
+                        reports.push(report);
+                    }
+                    Err(e) => {
+                        // Continue with the remaining plans: a hard
+                        // failure in one plan must not skip the rest
+                        // of an --all maintenance run.
+                        if multiple {
+                            eprintln!("{}: {e:#}", p.name);
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
+                }
             }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&reports)?);
@@ -242,6 +258,9 @@ fn real_main() -> Result<std::process::ExitCode> {
                         eprintln!("  error: {e}");
                     }
                 }
+            }
+            if let Some(e) = first_error {
+                return Err(e);
             }
             Ok(if any_errors {
                 std::process::ExitCode::from(2)
@@ -325,10 +344,20 @@ fn real_main() -> Result<std::process::ExitCode> {
                 let name = plan.as_deref().context("specify --plan <name> or --all")?;
                 vec![cfg.plan(name).with_context(|| format!("unknown plan '{name}'"))?]
             };
-            let passphrase = passphrase_env.as_ref().and_then(|var| std::env::var(var).ok());
+            // An explicitly named passphrase variable must exist:
+            // silently falling back to the plan's own variable would
+            // use a different passphrase than the operator asked for.
+            let passphrase = match passphrase_env {
+                Some(var) => Some(std::env::var(var).with_context(|| {
+                    format!("environment variable {var} named by --passphrase-env is not set")
+                })?),
+                None => None,
+            };
+            let multiple = plans.len() > 1;
             let mut results = Vec::new();
+            let mut first_error: Option<anyhow::Error> = None;
             for p in &plans {
-                let count = run::restore_plan(
+                match run::restore_plan(
                     &cfg,
                     p,
                     out,
@@ -336,16 +365,34 @@ fn real_main() -> Result<std::process::ExitCode> {
                     passphrase.as_deref(),
                     cli.quiet,
                     *check,
-                )?;
-                results.push(serde_json::json!({
-                    "plan": p.name, "out": out.display().to_string(), "files": count
-                }));
-                if !cli.json {
-                    println!("{}: restored {count} file(s) into {}", p.name, out.display());
+                ) {
+                    Ok(count) => {
+                        results.push(serde_json::json!({
+                            "plan": p.name, "out": out.display().to_string(), "files": count
+                        }));
+                        if !cli.json {
+                            println!("{}: restored {count} file(s) into {}", p.name, out.display());
+                        }
+                    }
+                    Err(e) => {
+                        if multiple {
+                            eprintln!("{}: {e:#}", p.name);
+                        }
+                        results.push(serde_json::json!({
+                            "plan": p.name, "out": out.display().to_string(),
+                            "files": 0, "error": format!("{e:#}")
+                        }));
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
                 }
             }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&results)?);
+            }
+            if let Some(e) = first_error {
+                return Err(e);
             }
             Ok(std::process::ExitCode::SUCCESS)
         }

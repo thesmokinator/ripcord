@@ -507,6 +507,124 @@ fn cli_restore_continues_after_failure_and_reports_summary() {
 }
 
 #[test]
+fn cli_restore_explicit_passphrase_env_must_be_set() {
+    std::env::set_var("RIPCORD_CLI_EXPLICIT_PASS", "cli-explicit-passphrase");
+    std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
+    let root = tempdir("passenv");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"enc\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = true\npassphrase_env = \"RIPCORD_CLI_EXPLICIT_PASS\"\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+    let out = run(&["--config", cfg.to_str().unwrap(), "run", "--plan", "enc"]);
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    // An explicitly named --passphrase-env that is unset must fail
+    // naming the variable, not silently fall back to the plan's
+    // own passphrase environment variable.
+    let restored = root.join("restored");
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "restore",
+        "--plan",
+        "enc",
+        "--out",
+        restored.to_str().unwrap(),
+        "--passphrase-env",
+        "RIPCORD_DEFINITELY_UNSET_VAR_XYZ",
+    ]);
+    assert!(!out.status.success(), "unset --passphrase-env must fail");
+    assert!(
+        stderr(&out).contains("RIPCORD_DEFINITELY_UNSET_VAR_XYZ"),
+        "error must name the requested variable: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn cli_run_all_continues_past_a_failing_plan() {
+    let root = tempdir("runall");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"good1\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = false\nsources = [\"docs\"]\n\
+             [[plans]]\nname = \"bad\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = true\npassphrase_env = \"RIPCORD_RUNALL_UNSET_PASS\"\nsources = [\"docs\"]\n\
+             [[plans]]\nname = \"good2\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = false\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+    std::env::remove_var("RIPCORD_RUNALL_UNSET_PASS");
+    let out = run(&["--config", cfg.to_str().unwrap(), "run", "--all"]);
+    assert!(!out.status.success(), "a failing plan must make --all fail overall");
+    let text = stdout(&out);
+    assert!(text.contains("good1:"), "first good plan report missing: {text}");
+    assert!(text.contains("good2:"), "second good plan must still run: {text}");
+    assert!(stderr(&out).contains("bad"), "failing plan must be named: {}", stderr(&out));
+}
+
+#[test]
+fn cli_restore_all_continues_past_a_failing_plan() {
+    let root = tempdir("restoreall");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"good1\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = false\nsources = [\"docs\"]\n\
+             [[plans]]\nname = \"bad\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = true\npassphrase_env = \"RIPCORD_RESTOREALL_UNSET_PASS\"\nsources = [\"docs\"]\n\
+             [[plans]]\nname = \"good2\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = false\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+    std::env::remove_var("RIPCORD_RESTOREALL_UNSET_PASS");
+    for plan in ["good1", "good2"] {
+        let out = run(&["--config", cfg.to_str().unwrap(), "run", "--plan", plan]);
+        assert!(out.status.success(), "run {plan} failed: {}", stderr(&out));
+    }
+    // "bad" has never run, so its restore fails hard; --all must
+    // still restore the other two plans and exit non-zero.
+    let restored = root.join("restored");
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "restore",
+        "--all",
+        "--out",
+        restored.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success(), "a failing plan must make restore --all fail overall");
+    let text = stdout(&out);
+    assert!(text.contains("good1: restored"), "good1 restore missing: {text}");
+    assert!(text.contains("good2: restored"), "good2 must still restore: {text}");
+    assert_eq!(
+        std::fs::read_to_string(restored.join("docs/a.txt")).unwrap(),
+        "alpha"
+    );
+}
+
+#[test]
 fn cli_init_writes_sample_config() {
     let root = tempdir("init");
     let cfg = root.join("nested/config.toml");

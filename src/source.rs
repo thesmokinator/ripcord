@@ -89,6 +89,23 @@ fn rel_string(root: &Path, path: &Path) -> String {
     s
 }
 
+/// Like `rel_string`, but returns `None` when any path component is
+/// not valid UTF-8: such names cannot round-trip through the
+/// manifest's string paths unambiguously (distinct byte sequences
+/// would collapse to the same replacement-character path), so the
+/// caller records an error instead of backing up a renamed file.
+fn rel_string_checked(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut s = String::new();
+    for c in rel.components() {
+        if !s.is_empty() {
+            s.push('/');
+        }
+        s.push_str(c.as_os_str().to_str()?);
+    }
+    Some(s)
+}
+
 fn metadata_of(path: &Path) -> (u64, Option<SystemTime>) {
     match std::fs::metadata(path) {
         Ok(m) => (m.len(), m.modified().ok()),
@@ -175,7 +192,17 @@ impl SourceProvider for FolderProvider {
             message,
         });
         let file_items = files.into_iter().map(move |p| {
-            let rel = format!("{}/{}", self.id, rel_string(&self.root, &p));
+            let Some(rel_tail) = rel_string_checked(&self.root, &p) else {
+                return SourceItem::Error {
+                    label: self.id.clone(),
+                    rel: format!("{}/{}", self.id, rel_string(&self.root, &p)),
+                    message: format!(
+                        "filename is not valid UTF-8 and cannot be backed up unambiguously: {}",
+                        p.display()
+                    ),
+                };
+            };
+            let rel = format!("{}/{}", self.id, rel_tail);
             let (size, mtime) = metadata_of(&p);
             SourceItem::File(SourceFile {
                 source_label: self.id.clone(),
@@ -200,16 +227,19 @@ pub struct ICloudDriveProvider {
     pub timeout: Duration,
     /// Whether dotfiles/dot-directories are included.
     pub include_hidden: bool,
+    /// Suppress stderr warnings (e.g. kickoff failures).
+    pub quiet: bool,
     scan: std::sync::OnceLock<ScanResult>,
 }
 
 impl ICloudDriveProvider {
     /// Provider rooted at the standard personal iCloud Drive location.
-    pub fn new(home: &Path, timeout_secs: u64, include_hidden: bool) -> Self {
+    pub fn new(home: &Path, timeout_secs: u64, include_hidden: bool, quiet: bool) -> Self {
         ICloudDriveProvider {
             root: home.join("Library/Mobile Documents/com~apple~CloudDocs"),
             timeout: Duration::from_secs(timeout_secs.max(1)),
             include_hidden,
+            quiet,
             scan: std::sync::OnceLock::new(),
         }
     }
@@ -424,11 +454,15 @@ impl SourceProvider for ICloudDriveProvider {
         if let Err(e) = crate::macos::start_download(&self.root) {
             match brctl_download(&self.root) {
                 Ok(()) => {}
-                Err(e2) => eprintln!(
-                    "[Files] warning: could not request iCloud downloads for {}: \
-                     NSFileManager: {e:#}; brctl: {e2:#}",
-                    self.root.display()
-                ),
+                Err(e2) => {
+                    if !self.quiet {
+                        eprintln!(
+                            "[Files] warning: could not request iCloud downloads for {}: \
+                             NSFileManager: {e:#}; brctl: {e2:#}",
+                            self.root.display()
+                        );
+                    }
+                }
             }
         }
     }
@@ -452,7 +486,17 @@ impl SourceProvider for ICloudDriveProvider {
             } else {
                 p.clone()
             };
-            let rel = format!("Files/{}", rel_string(&root, &real));
+            let Some(rel_tail) = rel_string_checked(&root, &real) else {
+                return SourceItem::Error {
+                    label: "Files".to_string(),
+                    rel: format!("Files/{}", rel_string(&root, &real)),
+                    message: format!(
+                        "filename is not valid UTF-8 and cannot be backed up unambiguously: {}",
+                        real.display()
+                    ),
+                };
+            };
+            let rel = format!("Files/{}", rel_tail);
             let (mut size, mut mtime) = metadata_of(&real);
             if !real.is_file() {
                 // Not materialized: placeholder metadata (size + mtime)
@@ -491,6 +535,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rel_string_checked_rejects_non_utf8_components() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = PathBuf::from("/root");
+        let bad = root.join(std::ffi::OsStr::from_bytes(&[0xff, b'.', b't']));
+        assert!(rel_string_checked(&root, &bad).is_none());
+        let good = root.join("a/b.txt");
+        assert_eq!(rel_string_checked(&root, &good).as_deref(), Some("a/b.txt"));
+    }
+
+    // APFS refuses non-UTF-8 names entirely, so this integration
+    // case can only run on Linux filesystems that allow them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folder_provider_rejects_non_utf8_names_as_errors() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempdir("nonutf8");
+        std::fs::write(dir.join("ok.txt"), "ok").unwrap();
+        let bad_name = std::ffi::OsStr::from_bytes(&[0xff, b'.', b't', b'x', b't']);
+        std::fs::write(dir.join(bad_name), "bad").unwrap();
+        let provider = FolderProvider::new("docs".to_string(), dir.clone(), false);
+        let items: Vec<SourceItem> = provider.items().collect();
+        let mut files = 0;
+        let mut errors = 0;
+        for item in &items {
+            match item {
+                SourceItem::File(f) => {
+                    files += 1;
+                    assert_eq!(f.rel, "docs/ok.txt");
+                }
+                SourceItem::Error { message, .. } => {
+                    errors += 1;
+                    assert!(message.contains("not valid UTF-8"), "{message}");
+                }
+            }
+        }
+        assert_eq!(files, 1);
+        assert_eq!(errors, 1);
     }
 
     #[test]
