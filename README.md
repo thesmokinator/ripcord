@@ -160,7 +160,7 @@ Any failure becomes an `error` manifest record, is shown immediately, and is sum
 
 PhotoKit export is done by a small embedded Swift helper, compiled on first use and cached under `~/.cache/ripcord/`. On the first Photos run, macOS asks for Photos permission for the terminal (or other process) running ripcord: grant it in System Settings > Privacy & Security > Photos. The permission is attributed to that terminal, so Photos runs should be launched from a terminal that has it (and re-granted if you switch terminals). The exporter only reads asset resources; it never writes to the Photos library.
 
-**Staging note:** the exporter writes every original to a temporary directory under `$TMPDIR` first, together with its manifest; ripcord then uploads one asset at a time and deletes each staged file right after it is stored. Temporary disk use therefore starts at roughly the size of the whole export and shrinks during the upload. If a run is interrupted, staged files that were not yet uploaded remain in `$TMPDIR` until the next run or a manual cleanup.
+**Staging note:** the exporter streams originals to a temporary directory under `$TMPDIR` alongside its manifest, and ripcord consumes each asset (upload, then delete the staged file) as soon as it appears; while several assets are queued unconsumed the exporter is paused, so temporary disk use stays bounded by the queued assets rather than the whole library. Export progress (`[n/total]` lines) is forwarded to stderr live. If a run is interrupted, staged files that were not yet uploaded remain in `$TMPDIR` until the next run’s stale-staging cleanup or a manual cleanup.
 
 ## Logging
 

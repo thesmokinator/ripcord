@@ -7,10 +7,12 @@
 //! asks for Photos permission for the terminal (or other process)
 //! running ripcord; that process owns the TCC consent.
 //!
-//! Exported originals are staged in a temporary directory and deleted
-//! as the engine copies them. This needs temporary disk roughly equal to
-//! the size of one item at a time for the staging files themselves, but
-//! the staging directory accumulates until consumed — see README.
+//! Exported originals are consumed in a stream: the engine copies
+//! each asset as the exporter produces it and deletes the staged
+//! file right after. When a few assets are already queued unconsumed
+//! the exporter is paused (SIGSTOP), so temporary disk use stays
+//! bounded by the queued assets plus the uploads in flight instead
+//! of the whole library — see README.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -263,7 +265,9 @@ impl PhotosProvider {
         PhotosProvider { quiet, staging: std::sync::Mutex::new(None) }
     }
 
-        fn run_export(&self) -> std::result::Result<PathBuf, String> {
+    /// Creates the staging directory and spawns the exporter,
+    /// returning the streaming iterator over its output.
+    fn start_export(&self) -> std::result::Result<PhotosItems, String> {
         let exporter = ensure_exporter().map_err(|e| format!("{e:#}"))?;
         let staging = std::env::temp_dir().join(format!(
             "ripcord-photos-{}-{:016x}",
@@ -274,25 +278,16 @@ impl PhotosProvider {
         if let Ok(mut slot) = self.staging.lock() {
             *slot = Some(staging.clone());
         }
-        let output = std::process::Command::new(&exporter)
-            .arg("--out")
-            .arg(&staging)
-            .output()
-            .map_err(|e| format!("cannot run Photos exporter {}: {e}", exporter.display()))?;
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if !output.status.success() {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(format!(
-                "Photos exporter failed (exit {}): {}",
-                output.status,
-                stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | ")
-            ));
+        match PhotosItems::spawn(&staging, &exporter, self.quiet) {
+            Ok(iter) => Ok(iter),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                if let Ok(mut slot) = self.staging.lock() {
+                    *slot = None;
+                }
+                Err(e)
+            }
         }
-        // Progress went to stderr; keep the tail for the run report.
-        if !stderr.is_empty() && !self.quiet {
-            eprintln!("[photos] {}", stderr.lines().last().unwrap_or(""));
-        }
-        Ok(staging)
     }
 }
 
@@ -306,63 +301,305 @@ impl Drop for PhotosProvider {
     }
 }
 
-/// Parses the exporter manifest into source items. Malformed lines,
-/// unsafe relative paths and staged files outside the staging
-/// directory become per-item errors instead of silently dropping
-/// the affected photo.
-fn parse_export_entries(text: &str, staging: &Path) -> Vec<SourceItem> {
-    let mut items = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+/// Forwards one exporter stderr line to the user's terminal
+/// (unless quiet): clear-line + `[photos] …` on a TTY so it sits
+/// above the engine's spinner, plain line otherwise.
+fn export_note(quiet: bool, line: &str) {
+    if quiet || line.is_empty() {
+        return;
+    }
+    use std::io::Write as _;
+    let mut io = std::io::stderr().lock();
+    if std::io::IsTerminal::is_terminal(&io) {
+        let width = crate::progress::terminal_width();
+        let shown: String = line.chars().take(width.saturating_sub(12)).collect();
+        let _ = writeln!(io, "\r\x1b[2K[photos] {shown}");
+    } else {
+        let _ = writeln!(io, "[photos] {line}");
+    }
+    let _ = io.flush();
+}
+
+/// Streaming iterator over a running exporter process: manifest
+/// lines are consumed as the exporter appends them and each asset
+/// becomes available to the engine immediately, instead of waiting
+/// for the whole library export to finish. When more than
+/// `MAX_QUEUED` assets are waiting unconsumed, the exporter is
+/// paused (SIGSTOP) so staged files cannot accumulate without
+/// bound while slow uploads catch up. Dropping the iterator kills
+/// the exporter.
+struct PhotosItems {
+    staging: PathBuf,
+    child: std::process::Child,
+    stderr_rx: std::sync::mpsc::Receiver<String>,
+    stderr_done: bool,
+    stderr_tail: Vec<String>,
+    manifest: Option<std::fs::File>,
+    manifest_buf: String,
+    manifest_eof: bool,
+    line_no: usize,
+    queue: std::collections::VecDeque<SourceItem>,
+    status: Option<std::process::ExitStatus>,
+    failure_yielded: bool,
+    paused: bool,
+    quiet: bool,
+}
+
+impl PhotosItems {
+    /// Spawn limit: exporter pauses while at least this many
+    /// exported assets are queued unconsumed.
+    const MAX_QUEUED: usize = 8;
+
+    fn spawn(staging: &Path, exporter: &Path, quiet: bool) -> Result<Self, String> {
+        let mut child = std::process::Command::new(exporter)
+            .arg("--out")
+            .arg(staging)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run Photos exporter {}: {e}", exporter.display()))?;
+        let stderr = child.stderr.take().expect("stderr was piped");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let text = line.trim_end_matches(['\n', '\r']).to_string();
+                        if tx.send(text).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(PhotosItems {
+            staging: staging.to_path_buf(),
+            child,
+            stderr_rx: rx,
+            stderr_done: false,
+            stderr_tail: Vec::new(),
+            manifest: None,
+            manifest_buf: String::new(),
+            manifest_eof: false,
+            line_no: 0,
+            queue: std::collections::VecDeque::new(),
+            status: None,
+            failure_yielded: false,
+            paused: false,
+            quiet,
+        })
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused || self.status.is_some() {
+            return;
         }
-        let entry: ExportEntry = match serde_json::from_str(line) {
-            Ok(e) => e,
-            Err(e) => {
-                items.push(SourceItem::Error {
-                    label: "Photos".to_string(),
-                    rel: "Photos".to_string(),
-                    message: format!("invalid Photos export manifest line {}: {e}", idx + 1),
-                });
+        let pid = self.child.id() as i32;
+        let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+        unsafe {
+            libc::kill(pid, signal);
+        }
+        self.paused = paused;
+    }
+
+    fn poll_manifest(&mut self) {
+        use std::io::Read as _;
+        if self.manifest.is_none() {
+            match std::fs::File::open(self.staging.join("manifest.jsonl")) {
+                Ok(f) => self.manifest = Some(f),
+                Err(_) => return,
+            }
+        }
+        let mut chunk = Vec::new();
+        if let Some(f) = self.manifest.as_mut() {
+            let mut buf = [0u8; 8192];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => {
+                        self.manifest_eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.manifest_eof = false;
+                        chunk.extend_from_slice(&buf[..n]);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            self.manifest_buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        let staging = self.staging.clone();
+        while let Some(pos) = self.manifest_buf.find('\n') {
+            let line: String = self.manifest_buf.drain(..=pos).collect();
+            let line = line.trim_end();
+            if line.is_empty() {
                 continue;
             }
-        };
-        if !valid_photo_rel(&entry.rel) {
-            items.push(SourceItem::Error {
-                label: "Photos".to_string(),
-                rel: entry.rel.clone(),
-                message: format!("invalid Photos export path: {}", entry.rel),
-            });
-            continue;
+            let item = parse_export_line(line, &staging, self.line_no);
+            self.line_no += 1;
+            self.queue.push_back(item);
         }
-        let Some(file) = safe_staged_path(staging, &entry.file) else {
-            items.push(SourceItem::Error {
-                label: "Photos".to_string(),
-                rel: entry.rel.clone(),
-                message: format!(
-                    "Photos exporter returned a file outside its staging directory: {}",
-                    entry.file.display()
-                ),
-            });
-            continue;
-        };
-        let mtime = if entry.mtime > 0 {
-            Some(UNIX_EPOCH + Duration::from_secs(entry.mtime as u64))
-        } else {
-            None
-        };
-        items.push(SourceItem::File(SourceFile {
-            source_label: "Photos".to_string(),
-            rel: entry.rel,
-            local_path: file.clone(),
-            size: entry.size,
-            mtime,
-            downloaded: false,
-            materialize: false,
-            temp_path: Some(file),
-        }));
     }
-    items
+
+    fn drain_stderr(&mut self) {
+        loop {
+            match self.stderr_rx.try_recv() {
+                Ok(line) => {
+                    self.stderr_tail.push(line.clone());
+                    if self.stderr_tail.len() > 3 {
+                        self.stderr_tail.remove(0);
+                    }
+                    export_note(self.quiet, &line);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.stderr_done = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Iterator for PhotosItems {
+    type Item = SourceItem;
+
+    fn next(&mut self) -> Option<SourceItem> {
+        loop {
+            self.drain_stderr();
+            self.poll_manifest();
+            if self.queue.is_empty() {
+                self.set_paused(false);
+            } else if self.queue.len() >= Self::MAX_QUEUED {
+                self.set_paused(true);
+            }
+            if let Some(item) = self.queue.pop_front() {
+                return Some(item);
+            }
+            if self.status.is_none() {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => self.status = Some(status),
+                    Ok(None) => {}
+                    Err(_) => return None,
+                }
+            }
+            if self.status.is_some() && self.stderr_done {
+                // Child exited and its stderr is drained; any
+                // unterminated final manifest line still counts.
+                if self.manifest_eof && !self.manifest_buf.trim().is_empty() {
+                    let staging = self.staging.clone();
+                    let line = std::mem::take(&mut self.manifest_buf);
+                    let item = parse_export_line(line.trim(), &staging, self.line_no);
+                    self.line_no += 1;
+                    self.queue.push_back(item);
+                    continue;
+                }
+                if let Some(status) = self.status {
+                    if !status.success() && !self.failure_yielded {
+                        self.failure_yielded = true;
+                        return Some(SourceItem::Error {
+                            label: "Photos".to_string(),
+                            rel: "Photos".to_string(),
+                            message: format!(
+                                "Photos exporter failed (exit {}): {}",
+                                status.code().unwrap_or(-1),
+                                self.stderr_tail.join(" | ")
+                            ),
+                        });
+                    }
+                }
+                if self.manifest.is_none() && !self.failure_yielded {
+                    self.failure_yielded = true;
+                    return Some(SourceItem::Error {
+                        label: "Photos".to_string(),
+                        rel: "Photos".to_string(),
+                        message:
+                            "cannot read Photos export manifest: No such file or directory"
+                                .to_string(),
+                    });
+                }
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for PhotosItems {
+    fn drop(&mut self) {
+        if self.status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Parses one exporter manifest line into a source item. Malformed
+/// lines, unsafe relative paths and staged files outside the
+/// staging directory become per-item errors instead of silently
+/// dropping the affected photo.
+fn parse_export_line(line: &str, staging: &Path, idx: usize) -> SourceItem {
+    let entry: ExportEntry = match serde_json::from_str(line) {
+        Ok(e) => e,
+        Err(e) => {
+            return SourceItem::Error {
+                label: "Photos".to_string(),
+                rel: "Photos".to_string(),
+                message: format!("invalid Photos export manifest line {}: {e}", idx + 1),
+            };
+        }
+    };
+    if !valid_photo_rel(&entry.rel) {
+        return SourceItem::Error {
+            label: "Photos".to_string(),
+            rel: entry.rel.clone(),
+            message: format!("invalid Photos export path: {}", entry.rel),
+        };
+    }
+    let Some(file) = safe_staged_path(staging, &entry.file) else {
+        return SourceItem::Error {
+            label: "Photos".to_string(),
+            rel: entry.rel.clone(),
+            message: format!(
+                "Photos exporter returned a file outside its staging directory: {}",
+                entry.file.display()
+            ),
+        };
+    };
+    let mtime = if entry.mtime > 0 {
+        Some(UNIX_EPOCH + Duration::from_secs(entry.mtime as u64))
+    } else {
+        None
+    };
+    SourceItem::File(SourceFile {
+        source_label: "Photos".to_string(),
+        rel: entry.rel,
+        local_path: file.clone(),
+        size: entry.size,
+        mtime,
+        downloaded: false,
+        materialize: false,
+        temp_path: Some(file),
+    })
+}
+
+/// Parses a whole exporter manifest into source items.
+/// (Test helper: production streaming uses `parse_export_line`.)
+#[cfg(test)]
+fn parse_export_entries(text: &str, staging: &Path) -> Vec<SourceItem> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(idx, line)| parse_export_line(line, staging, idx))
+        .collect()
 }
 
 impl SourceProvider for PhotosProvider {
@@ -371,34 +608,16 @@ impl SourceProvider for PhotosProvider {
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = SourceItem> + '_> {
-                        {
-            match self.run_export() {
-                Ok(staging) => {
-                    let manifest_path = staging.join("manifest.jsonl");
-                    let items: Vec<SourceItem> = match std::fs::read_to_string(&manifest_path) {
-                        Ok(text) => parse_export_entries(&text, &staging),
-                        Err(e) => {
-                            let _ = std::fs::remove_dir_all(&staging);
-                            if let Ok(mut slot) = self.staging.lock() {
-                                *slot = None;
-                            }
-                            return Box::new(std::iter::once(SourceItem::Error {
-                                label: "Photos".to_string(),
-                                rel: "Photos".to_string(),
-                                message: format!("cannot read Photos export manifest: {e}"),
-                            }));
-                        }
-                    };
-                    // The staging tree itself is removed when this
-                    // provider is dropped at the end of the run.
-                    Box::new(items.into_iter())
-                }
-                Err(message) => Box::new(std::iter::once(SourceItem::Error {
-                    label: "Photos".to_string(),
-                    rel: "Photos".to_string(),
-                    message,
-                })),
-            }
+        // Streaming: assets are yielded as the exporter produces
+        // them; the staging tree is removed when this provider is
+        // dropped at the end of the run.
+        match self.start_export() {
+            Ok(iter) => Box::new(iter),
+            Err(message) => Box::new(std::iter::once(SourceItem::Error {
+                label: "Photos".to_string(),
+                rel: "Photos".to_string(),
+                message,
+            })),
         }
     }
 }
@@ -489,6 +708,89 @@ mod tests {
         assert_eq!(safe_staged_path(&staging, &inside), Some(inside.clone()));
         assert_eq!(safe_staged_path(&staging, &outside), None);
         assert_eq!(safe_staged_path(&staging, &staging.join("missing.jpg")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_fake_exporter(dir: &Path, script: &str) -> PathBuf {
+        let path = dir.join("fake-exporter.sh");
+        std::fs::write(&path, script).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn streaming_items_arrive_before_exporter_finishes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ripcord-photo-stream-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let script = write_fake_exporter(
+            &dir,
+            "#!/bin/sh\n\
+             OUT=\"$2\"\n\
+             mkdir -p \"$OUT/files\"\n\
+             printf 'photo-a' > \"$OUT/files/000001-a.jpg\"\n\
+             printf '{\"rel\":\"Photos/2026/a.jpg\",\"file\":\"%s/files/000001-a.jpg\",\"size\":7,\"mtime\":1700000000}\\n' \"$OUT\" >> \"$OUT/manifest.jsonl\"\n\
+             echo \"assets: 2\" >&2\n\
+             echo \"[1/2] Photos/2026/a.jpg\" >&2\n\
+             sleep 2\n\
+             printf 'photo-b' > \"$OUT/files/000002-b.jpg\"\n\
+             printf '{\"rel\":\"Photos/2026/b.jpg\",\"file\":\"%s/files/000002-b.jpg\",\"size\":7,\"mtime\":1700000000}\\n' \"$OUT\" >> \"$OUT/manifest.jsonl\"\n\
+             echo \"[2/2] Photos/2026/b.jpg\" >&2\n",
+        );
+        let started = std::time::Instant::now();
+        let mut iter = PhotosItems::spawn(&staging, &script, true).unwrap();
+        let first = iter.next().expect("first streamed item");
+        let first_elapsed = started.elapsed();
+        let rest: Vec<SourceItem> = iter.collect();
+        assert!(
+            first_elapsed < std::time::Duration::from_secs(2),
+            "first item must stream in before the exporter finishes (took {first_elapsed:?})"
+        );
+        match &first {
+            SourceItem::File(f) => {
+                assert_eq!(f.rel, "Photos/2026/a.jpg");
+                assert_eq!(std::fs::read(&f.local_path).unwrap(), b"photo-a");
+            }
+            SourceItem::Error { message, .. } => panic!("first item is an error: {message}"),
+        }
+        assert_eq!(rest.len(), 1);
+        match &rest[0] {
+            SourceItem::File(f) => assert_eq!(f.rel, "Photos/2026/b.jpg"),
+            SourceItem::Error { message, .. } => panic!("second item is an error: {message}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_exporter_failure_yields_error_item() {
+        let dir = std::env::temp_dir().join(format!(
+            "ripcord-photo-stream-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let script = write_fake_exporter(
+            &dir,
+            "#!/bin/sh\n\
+             echo \"Photos access not authorized (status 2). Grant access in System Settings > Privacy & Security > Photos.\" >&2\n\
+             exit 2\n",
+        );
+        let mut iter = PhotosItems::spawn(&staging, &script, true).unwrap();
+        let first = iter.next().expect("failure must yield an error item");
+        match &first {
+            SourceItem::Error { message, .. } => {
+                assert!(message.contains("exit 2"), "{message}");
+                assert!(message.contains("not authorized"), "{message}");
+            }
+            SourceItem::File(_) => panic!("expected an error item, got a file"),
+        }
+        assert!(iter.next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

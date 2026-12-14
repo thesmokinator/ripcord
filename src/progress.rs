@@ -113,7 +113,7 @@ fn truncate_end(s: &str, max_chars: usize) -> String {
 
 /// Terminal width in columns for stderr, via `ioctl(TIOCGWINSZ)`,
 /// falling back to `$COLUMNS`, then 100.
-fn terminal_width() -> usize {
+pub(crate) fn terminal_width() -> usize {
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         if libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
