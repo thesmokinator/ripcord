@@ -139,6 +139,7 @@ fn snapshot_hardlinks_unchanged_files() {
 #[test]
 fn encrypted_run_hides_names_and_restores() {
     std::env::set_var("RIPCORD_IT_PASSPHRASE", "test-passphrase-123");
+    std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
     let root = temp_root("enc");
     let src = root.join("src");
     let dest = root.join("dest");
@@ -300,6 +301,7 @@ fn deep_verify_passes_intact_and_detects_plain_corruption() {
 #[test]
 fn deep_verify_encrypted_intact_and_corrupt_ciphertext() {
     std::env::set_var("RIPCORD_DEEP_PASSPHRASE", "deep-test-passphrase");
+    std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
     let root = temp_root("deepenc");
     let src = root.join("src");
     let dest = root.join("dest");

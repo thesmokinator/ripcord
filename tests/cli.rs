@@ -316,6 +316,7 @@ fn cli_verify_deep_detects_corruption() {
 #[test]
 fn cli_verify_deep_reports_key_and_origin() {
     std::env::set_var("RIPCORD_CLI_DEEP_PASS", "cli-deep-passphrase");
+    std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
     let root = tempdir("deepdiag");
     let cfg = root.join("config.toml");
     let src = root.join("src");
@@ -440,6 +441,7 @@ fn cli_restore_check_detects_corruption() {
 #[test]
 fn cli_restore_continues_after_failure_and_reports_summary() {
     std::env::set_var("RIPCORD_CLI_RESTORE_PASS", "cli-restore-passphrase");
+    std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
     let root = tempdir("restorecontinue");
     let cfg = root.join("config.toml");
     let src = root.join("src");

@@ -525,13 +525,41 @@ mod tests {
         assert_eq!(a.len(), 64);
     }
 
+    /// Speeds up scrypt in tests (the production default is 18).
+    /// Fixtures that must carry a specific factor bypass the env via
+    /// `encrypt_with_log_n`, so parallel tests setting this cannot
+    /// race them.
+    fn fast_work_factor() {
+        std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
+    }
+
+    /// Encrypts `plaintext` to `dst` with an explicit work factor,
+    /// bypassing the env-driven production resolution.
+    fn encrypt_with_log_n(passphrase: &str, plaintext: &[u8], log_n: u8, dst: &Path) {
+        use std::io::Write as _;
+        let secret = age::secrecy::SecretString::from(passphrase.to_owned());
+        let mut recipient = age::scrypt::Recipient::new(secret);
+        recipient.set_work_factor(log_n);
+        let encryptor = age::Encryptor::with_recipients(
+            std::iter::once(&recipient as &dyn age::Recipient),
+        )
+        .unwrap();
+        let mut out = std::fs::File::create(dst).unwrap();
+        let mut writer = encryptor.wrap_output(&mut out).unwrap();
+        writer.write_all(plaintext).unwrap();
+        writer.finish().unwrap();
+    }
+
     #[test]
     fn encrypted_header_reports_configured_work_factor() {
         let dir = tempfile_dir();
-        let src = dir.join("wf-plain.txt");
         let enc = dir.join("wf-enc.age");
-        std::fs::write(&src, b"hello ripcord").unwrap();
-        encrypt_file("correct horse battery staple", &src, &enc).unwrap();
+        encrypt_with_log_n(
+            "correct horse battery staple",
+            b"hello ripcord",
+            DEFAULT_ENCRYPT_LOG_N,
+            &enc,
+        );
         // Deterministic: NOT the machine-measured age target (~1s of
         // work here and now), which varies with load and has made
         // objects undecryptable under age's measured acceptance cap.
@@ -560,7 +588,7 @@ mod tests {
         let src = dir.join("cap-plain.txt");
         let enc = dir.join("cap-enc.age");
         std::fs::write(&src, b"hello ripcord").unwrap();
-        encrypt_file("pw-cap", &src, &enc).unwrap();
+        encrypt_with_log_n("pw-cap", b"hello ripcord", DEFAULT_ENCRYPT_LOG_N, &enc);
         let mut sink: Vec<u8> = Vec::new();
         let err = decrypt_to_writer("pw-cap", &enc, &mut sink, None, 10).unwrap_err();
         let msg = format!("{err:#}");
@@ -572,6 +600,7 @@ mod tests {
 
     #[test]
     fn decrypt_file_progress_removes_partial_output_on_failure() {
+        fast_work_factor();
         let dir = tempfile_dir();
         let src = dir.join("partial-plain.txt");
         let enc = dir.join("partial-enc.age");
@@ -599,6 +628,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_roundtrip() {
+        fast_work_factor();
         let dir = tempfile_dir();
         let src = dir.join("plain.txt");
         let enc = dir.join("enc.age");
@@ -611,6 +641,7 @@ mod tests {
 
     #[test]
     fn decrypt_file_progress_reports_plaintext_bytes() {
+        fast_work_factor();
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
         let dir = tempfile_dir();
@@ -631,6 +662,7 @@ mod tests {
 
     #[test]
     fn decrypt_file_sha256_matches_plaintext_and_reports_progress() {
+        fast_work_factor();
         use sha2::Digest as _;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -654,6 +686,7 @@ mod tests {
 
     #[test]
     fn decrypt_file_sha256_wrong_passphrase_errors() {
+        fast_work_factor();
         let dir = tempfile_dir();
         let src = dir.join("hash2-plain.txt");
         let enc = dir.join("hash2-enc.age");
@@ -664,6 +697,7 @@ mod tests {
 
     #[test]
     fn encrypt_streaming_roundtrip_and_progress() {
+        fast_work_factor();
         use std::cell::Cell;
         use std::io::Write as _;
         let dir = tempfile_dir();
