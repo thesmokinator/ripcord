@@ -101,6 +101,40 @@ fn mirrored_moves_deletions_to_deleted() {
 }
 
 #[test]
+fn mirrored_delete_recreate_delete_keeps_newest_in_deleted() {
+    let root = temp_root("mirrorcycle");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("gone.txt"), "version-one");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Mirrored, false, None);
+    let plan = cfg.plans[0].clone();
+    run_plan(&cfg, &plan, false, false, true).unwrap();
+
+    // Delete: v1 moves to Deleted/.
+    std::fs::remove_file(src.join("gone.txt")).unwrap();
+    run_plan(&cfg, &plan, false, false, true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dest.join("Deleted/docs/gone.txt")).unwrap(),
+        "version-one"
+    );
+
+    // Recreate with new content and back up, then delete again: the
+    // second deletion must overwrite Deleted/ with v2, not keep v1
+    // while deleting the only v2 copy from the live tree.
+    write(&src.join("gone.txt"), "version-two-longer");
+    run_plan(&cfg, &plan, false, false, true).unwrap();
+    std::fs::remove_file(src.join("gone.txt")).unwrap();
+    let r = run_plan(&cfg, &plan, false, false, true).unwrap();
+    assert_eq!(r.deleted, 1);
+    assert!(!dest.join("docs/gone.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("Deleted/docs/gone.txt")).unwrap(),
+        "version-two-longer"
+    );
+}
+
+#[test]
 fn snapshot_hardlinks_unchanged_files() {
     let root = temp_root("snap");
     let src = root.join("src");
@@ -363,6 +397,95 @@ fn restore_check_passes_intact_and_detects_corruption() {
     let msg = format!("{err:#}");
     assert!(msg.contains("restore --check failed"), "{msg}");
     assert!(msg.contains("1 problem"), "{msg}");
+}
+
+#[test]
+fn restore_rejects_tampered_manifest_traversal() {
+    let root = temp_root("traversal");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "hello");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
+    let plan = cfg.plans[0].clone();
+    run_plan(&cfg, &plan, false, false, true).unwrap();
+
+    // Tamper with the stored manifest: point a.txt outside the
+    // restore output directory.
+    let manifest = std::fs::read_dir(dest.join(".ripcord/runs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+        .expect("manifest chunk");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let tampered = text
+        .replace("\"rel\":\"docs/a.txt\"", "\"rel\":\"../evil.txt\"")
+        .replace("\"name\":\"docs/a.txt\"", "\"name\":\"../evil.txt\"");
+    assert_ne!(tampered, text);
+    std::fs::write(&manifest, tampered).unwrap();
+
+    let out = root.join("out");
+    let err = restore_plan(&cfg, &plan, &out, None, None, true, false).unwrap_err();
+    assert!(format!("{err:#}").contains("invalid manifest path"), "{err:#}");
+    assert!(!root.join("evil.txt").exists(), "restore escaped its output directory");
+}
+
+#[test]
+fn dry_run_snapshot_writes_nothing() {
+    let root = temp_root("drysnap");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("stable.txt"), "stable-content");
+    write(&src.join("changing.txt"), "v1");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Snapshot, false, None);
+    let plan = cfg.plans[0].clone();
+    let r1 = run_plan(&cfg, &plan, false, false, true).unwrap();
+
+    // Second run as dry-run: one file changed, one unchanged. The
+    // unchanged file must NOT be hard-linked into a new snapshot
+    // directory: a dry run writes nothing at all.
+    write(&src.join("changing.txt"), "v2-longer");
+    let dry = run_plan(&cfg, &plan, true, false, true).unwrap();
+    assert!(dry.dry_run);
+    assert_ne!(dry.run_id, r1.run_id);
+    assert!(
+        !dest.join(&dry.run_id).exists(),
+        "dry-run snapshot must not create its run directory"
+    );
+    let run_dirs: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir() && e.file_name() != ".ripcord")
+        .collect();
+    assert_eq!(run_dirs.len(), 1, "only the real snapshot may exist after a dry run");
+}
+
+#[test]
+fn truncated_destination_object_is_recopied_not_skipped() {
+    let root = temp_root("truncdest");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "hello world, full content");
+
+    let cfg = cfg_with_plan(dest.clone(), src.clone(), Mode::Incremental, false, None);
+    let plan = cfg.plans[0].clone();
+    let r1 = run_plan(&cfg, &plan, false, false, true).unwrap();
+    assert_eq!(r1.copied, 1);
+
+    // Truncate the stored object (simulating a partial upload that
+    // was accepted by the destination).
+    write(&dest.join("docs/a.txt"), "hello");
+
+    // The next run must notice the size mismatch against the
+    // previous object and re-copy, not skip based on existence.
+    let r2 = run_plan(&cfg, &plan, false, false, true).unwrap();
+    assert_eq!(r2.copied, 1, "truncated destination object must be re-copied: {r2:?}");
+    assert_eq!(
+        std::fs::read_to_string(dest.join("docs/a.txt")).unwrap(),
+        "hello world, full content"
+    );
 }
 
 #[test]

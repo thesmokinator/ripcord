@@ -1081,11 +1081,19 @@ impl S3Client {
         let src_key = self.key_for(src_rel);
         let dst_key = self.key_for(dst_rel);
         let source = format!("/{}/{}", uri_encode_segment(&self.bucket), uri_encode_key(&src_key));
-        self.request(
+        let resp = self.request(
             "PUT", &dst_key, &[],
             &[("x-amz-copy-source".to_string(), source)],
             &sha256_hex(b""), None, None,
         )?;
+        // S3 CopyObject can report failure with HTTP 200 and an
+        // embedded <Error> document (unlike most operations).
+        // Callers may delete the source right after a copy, so a
+        // lied-about success here would lose data.
+        let body = resp.into_string().unwrap_or_default();
+        if body.contains("<Error>") || body.contains("<Code>") {
+            anyhow::bail!("S3 CopyObject {src_key} -> {dst_key} failed: {body}");
+        }
         Ok(())
     }
 
@@ -1400,6 +1408,62 @@ mod tests {
         assert!(msg.contains("truncated download"), "{msg}");
         assert!(msg.contains("100"), "{msg}");
         assert!(msg.contains("40"), "{msg}");
+    }
+
+    /// One-shot HTTP server responding to a single request with the
+    /// given body (and a correct Content-Length). Returns the port
+    /// and the server thread handle.
+    fn serve_once(body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut received = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn copy_rejects_200_response_with_error_body() {
+        let (port, server) = serve_once(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>copy rejected</Message></Error>",
+        );
+        let mut client = dummy_client();
+        client.endpoint = format!("http://127.0.0.1:{port}");
+        let err = client.copy("src.bin", "dst.bin").unwrap_err();
+        server.join().unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CopyObject"), "{msg}");
+        assert!(msg.contains("AccessDenied"), "{msg}");
+    }
+
+    #[test]
+    fn copy_accepts_success_result_body() {
+        let (port, server) = serve_once(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"abc\"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>",
+        );
+        let mut client = dummy_client();
+        client.endpoint = format!("http://127.0.0.1:{port}");
+        client.copy("src.bin", "dst.bin").unwrap();
+        server.join().unwrap();
     }
 
     fn dummy_client() -> S3Client {

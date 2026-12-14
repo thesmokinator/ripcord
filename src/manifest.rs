@@ -6,7 +6,7 @@
 //! plaintext state file with plan bookkeeping (last run, snapshots,
 //! in-progress run for resume).
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -90,6 +90,46 @@ pub fn records_to_bytes(records: &[Record]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Validates one manifest path field: must be non-empty, relative
+/// and free of `..` or empty components. Manifests are read back
+/// from destinations that may have been tampered with, and their
+/// paths are later joined onto local restore/staging directories.
+fn validate_manifest_path(field: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("invalid manifest path ({field}): empty path");
+    }
+    if value.starts_with('/') {
+        bail!("invalid manifest path ({field}): absolute path {value:?}");
+    }
+    for component in value.split('/') {
+        if component.is_empty() || component == ".." {
+            bail!("invalid manifest path ({field}): unsafe component in {value:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Validates every path carried by manifest records (`rel`, `name`
+/// and the optional snapshot-reuse `ref_key`). For encrypted plans
+/// the object `name` must additionally be a single flat component
+/// (the HMAC hex name), never a path.
+pub fn validate_record_paths(records: &[Record], encrypt: bool) -> Result<()> {
+    for rec in records {
+        validate_manifest_path("rel", &rec.rel)?;
+        validate_manifest_path("name", &rec.name)?;
+        if encrypt && rec.name.contains('/') {
+            bail!(
+                "invalid manifest path (name): encrypted object name must be a single component: {:?}",
+                rec.name
+            );
+        }
+        if let Some(ref_key) = &rec.ref_key {
+            validate_manifest_path("ref_key", ref_key)?;
+        }
+    }
+    Ok(())
+}
+
 /// Parses JSONL bytes into records.
 pub fn records_from_bytes(bytes: &[u8]) -> Result<Vec<Record>> {
     let text = String::from_utf8_lossy(bytes);
@@ -100,6 +140,7 @@ pub fn records_from_bytes(bytes: &[u8]) -> Result<Vec<Record>> {
         }
         out.push(serde_json::from_str::<Record>(line).context("corrupt manifest line")?);
     }
+    validate_record_paths(&out, false)?;
     Ok(out)
 }
 

@@ -287,14 +287,20 @@ fn decode_manifest(
     passphrase: Option<&str>,
     key: &str,
 ) -> Result<Option<Vec<Record>>> {
-    if encrypt {
+    let records = if encrypt {
         let pass = passphrase.context("encrypted manifest requires the plan passphrase")?;
         let plain = crate::encrypt::decrypt_bytes(pass, bytes)
             .with_context(|| format!("cannot decrypt manifest {key}"))?;
-        Ok(Some(records_from_bytes(&plain)?))
+        records_from_bytes(&plain)?
     } else {
-        Ok(Some(records_from_bytes(bytes)?))
-    }
+        records_from_bytes(bytes)?
+    };
+    // Full validation (including the encrypted flat-name rule) at
+    // the manifest boundary, before any record path is joined onto
+    // a local directory.
+    crate::manifest::validate_record_paths(&records, encrypt)
+        .with_context(|| format!("manifest {key} failed path validation"))?;
+    Ok(Some(records))
 }
 
 /// Builds the providers for a plan's sources.
@@ -338,12 +344,28 @@ fn is_hidden_path(rel: &str) -> bool {
     rel.split('/').skip(1).any(|c| c.len() > 1 && c.starts_with('.'))
 }
 
+/// Whether a stored object's size is consistent with the plaintext
+/// size recorded for it: exact for plain objects, and within the
+/// age overhead allowance (header plus per-chunk authentication
+/// tags, generously bounded) for encrypted ones. This is a
+/// truncation sanity check — integrity itself is proven by the
+/// SHA-256 recorded at backup time (see `verify --deep`).
+fn stored_size_ok(plan: &Plan, plaintext_size: u64, stored_size: u64) -> bool {
+    if !plan.encrypt {
+        return stored_size == plaintext_size;
+    }
+    let chunks = plaintext_size / 65536 + 1;
+    let max_overhead = 8192u64.saturating_add(64u64.saturating_mul(chunks));
+    stored_size >= plaintext_size
+        && stored_size <= plaintext_size.saturating_add(max_overhead)
+}
+
 /// Returns a manifest record when the file is unchanged according to
 /// its (possibly placeholder) metadata alone — same size and mtime as
-/// the previous run, with the previous object still present — so the
-/// engine can skip it without materializing (downloading) it first.
-/// Snapshot semantics (hard-link / by-reference reuse) are delegated
-/// to `finish_unchanged`.
+/// the previous run, with the previous object still present at a
+/// plausible size — so the engine can skip it without materializing
+/// (downloading) it first. Snapshot semantics (hard-link /
+/// by-reference reuse) are delegated to `finish_unchanged`.
 #[allow(clippy::too_many_arguments)]
 fn metadata_skip_record(
     plan: &Plan,
@@ -351,9 +373,10 @@ fn metadata_skip_record(
     root: &str,
     prev_run_root: &str,
     prev: Option<&Record>,
-    existing_prev: &HashSet<String>,
+    existing_prev: &HashMap<String, u64>,
     passphrase: Option<&str>,
     file: &SourceFile,
+    dry_run: bool,
 ) -> Option<Record> {
     let prev = prev.filter(|p| p.status != Status::Error && p.status != Status::Deleted)?;
     if prev.size != file.size {
@@ -367,8 +390,9 @@ fn metadata_skip_record(
         .ref_key
         .clone()
         .unwrap_or_else(|| object_key(prev_run_root, &prev.name, plan.encrypt));
-    if !existing_prev.contains(&prev_key) {
-        return None;
+    match existing_prev.get(&prev_key) {
+        Some(&stored) if stored_size_ok(plan, prev.size, stored) => {}
+        _ => return None,
     }
     let name = record_name(plan, passphrase, &file.rel);
     let base = Record {
@@ -383,7 +407,7 @@ fn metadata_skip_record(
         ref_key: None,
         downloaded: false,
     };
-    finish_unchanged(plan, store, root, prev, &prev_key, base).ok()
+    finish_unchanged(plan, store, root, prev, &prev_key, base, dry_run).ok()
 }
 
 fn unix_millis(t: Option<SystemTime>) -> Option<i64> {
@@ -518,8 +542,10 @@ pub fn run_plan(
     let mut progress = crate::progress::Progress::new(&plan.name, quiet);
     // Parallel existence pre-check: one pass over the previous run's
     // objects (workers hide round-trip latency), then the per-item loop
-    // consults this set instead of a serial HEAD per file.
-    let existing_prev: HashSet<String> = {
+    // consults these stored sizes instead of a serial HEAD per file.
+    // Sizes matter: existence alone would silently accept a truncated
+    // destination object as the unchanged previous version.
+    let existing_prev: HashMap<String, u64> = {
         let keys: Vec<String> = prev_records
             .values()
             .filter(|p| p.status != Status::Error && p.status != Status::Deleted)
@@ -530,12 +556,19 @@ pub fn run_plan(
             })
             .collect();
         if keys.is_empty() {
-            HashSet::new()
+            HashMap::new()
         } else {
             let workers = head_workers();
             progress.verifying_start(keys.len(), workers);
             let counter = progress.verify_counter();
-            store.head_many(&keys, workers, Some(&counter))
+            store
+                .head_many_detailed(&keys, workers, Some(&counter))
+                .into_iter()
+                .filter_map(|(k, r)| match r {
+                    Ok(Some(size)) => Some((k, size)),
+                    _ => None,
+                })
+                .collect()
         }
     };
     let mut records: Vec<Record> = Vec::new();
@@ -674,6 +707,7 @@ pub fn run_plan(
                                 &existing_prev,
                                 passphrase.as_deref(),
                                 &file,
+                                dry_run,
                             ) {
                                 break 'process Ok(rec);
                             }
@@ -842,7 +876,20 @@ pub fn run_plan(
             }
             let prev_key = object_key(&prev_run_root, &prev.name, plan.encrypt);
             let deleted_key = object_key("Deleted", &prev.name, plan.encrypt);
-            match store.copy(&prev_key, &deleted_key).and_then(|_| store.delete(&prev_key)) {
+            // Copy first, verify the Deleted object really landed,
+            // and only then delete the live copy: a failed or lying
+            // copy must never destroy the only remaining version.
+            let move_result = (|| -> Result<()> {
+                store.copy(&prev_key, &deleted_key)?;
+                match store.head_size(&deleted_key)? {
+                    Some(_) => {}
+                    None => anyhow::bail!(
+                        "copied object missing at {deleted_key} after copy from {prev_key}"
+                    ),
+                }
+                store.delete(&prev_key)
+            })();
+            match move_result {
                 Ok(()) => {
                     let mut rec = prev.clone();
                     rec.status = Status::Deleted;
@@ -937,7 +984,7 @@ fn process_file(
     root: &str,
     prev_run_root: &str,
     prev: Option<&Record>,
-    existing_prev: &HashSet<String>,
+    existing_prev: &HashMap<String, u64>,
     passphrase: Option<&str>,
     dry_run: bool,
     file: &SourceFile,
@@ -969,17 +1016,20 @@ fn process_file(
                 .ref_key
                 .clone()
                 .unwrap_or_else(|| object_key(prev_run_root, &prev.name, plan.encrypt));
-            let prev_exists = existing_prev.contains(&prev_key);
-            if prev_exists {
+            let prev_ok = existing_prev
+                .get(&prev_key)
+                .map(|&stored| stored_size_ok(plan, prev.size, stored))
+                .unwrap_or(false);
+            if prev_ok {
                 if mtime_equal {
                     base.sha256 = prev.sha256.clone();
-                    return finish_unchanged(plan, store, root, prev, &prev_key, base);
+                    return finish_unchanged(plan, store, root, prev, &prev_key, base, dry_run);
                 }
                 if let Some(prev_hash) = &prev.sha256 {
                     let hash = crate::s3::sha256_file(&file.local_path)?;
                     if &hash == prev_hash {
                         base.sha256 = Some(hash);
-                        return finish_unchanged(plan, store, root, prev, &prev_key, base);
+                        return finish_unchanged(plan, store, root, prev, &prev_key, base, dry_run);
                     }
                 }
             }
@@ -1012,6 +1062,26 @@ fn process_file(
             Some(progress.file_progress_handle()),
         )?;
     }
+    // Verify what actually landed at the destination before calling
+    // this a copy (and before the caller may evict the iCloud local
+    // copy): a truncated stored object must surface as an error
+    // record here, never as a silent successful backup.
+    match store.head_size(&dest_key)? {
+        Some(stored) if stored_size_ok(plan, file.size, stored) => {}
+        Some(stored) => {
+            anyhow::bail!(
+                "stored object size mismatch for {} ({dest_key}): plaintext {} bytes, stored {stored} bytes",
+                file.rel,
+                file.size
+            );
+        }
+        None => {
+            anyhow::bail!(
+                "stored object missing after upload for {} ({dest_key})",
+                file.rel
+            );
+        }
+    }
     Ok(base)
 }
 
@@ -1025,6 +1095,7 @@ fn finish_unchanged(
     prev: &Record,
     prev_key: &str,
     mut base: Record,
+    dry_run: bool,
 ) -> Result<Record> {
     if plan.mode.is_snapshot() && prev_key != object_key(root, &prev.name, plan.encrypt) {
         let dest_key = object_key(root, &prev.name, plan.encrypt);
@@ -1037,7 +1108,11 @@ fn finish_unchanged(
         // is available too. To avoid S3 duplication we treat snapshot
         // reuse as a reference unless the store is a folder store.
         if store.is_folder() {
-            store.copy(prev_key, &dest_key)?;
+            // A dry run reports the would-be hard link but creates
+            // nothing: no new snapshot directory, no links.
+            if !dry_run {
+                store.copy(prev_key, &dest_key)?;
+            }
             base.status = Status::Copied;
         } else {
             base.status = Status::Reused;
@@ -1147,7 +1222,7 @@ fn restore_plan_inner(
         } else {
             rec.rel.clone()
         };
-        let out_path = out_dir.join(&rel_out);
+        let out_path = crate::dest::safe_join(out_dir, &rel_out)?;
         let outcome = (|| -> Result<()> {
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -1953,11 +2028,11 @@ mod metadata_skip_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = FolderStore::new(dir).unwrap();
         store.put_bytes("docs/a.txt", b"hello").unwrap();
-        let existing: HashSet<String> = ["docs/a.txt".to_string()].into_iter().collect();
+        let existing: HashMap<String, u64> = [("docs/a.txt".to_string(), 5)].into_iter().collect();
         let prev = prev_record(1_700_000_000_000);
         let file = source_file(5, 1_700_000_000_000);
         let rec = metadata_skip_record(
-            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file,
+            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file, false,
         )
         .expect("metadata match should skip");
         assert_eq!(rec.status, Status::Skipped);
@@ -1970,31 +2045,96 @@ mod metadata_skip_tests {
             .join(format!("ripcord-skip-test2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = FolderStore::new(dir).unwrap();
-        let existing: HashSet<String> = ["docs/a.txt".to_string()].into_iter().collect();
+        let existing: HashMap<String, u64> = [("docs/a.txt".to_string(), 5)].into_iter().collect();
         let prev = prev_record(1_700_000_000_000);
         // mtime differs -> no skip (falls through to download + hash)
         let file = source_file(5, 1_700_000_001_000);
         assert!(metadata_skip_record(
-            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file
+            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file, false
         )
         .is_none());
         // size differs -> no skip
         let file = source_file(6, 1_700_000_000_000);
         assert!(metadata_skip_record(
-            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file
+            &test_plan(), &store, "", "", Some(&prev), &existing, None, &file, false
         )
         .is_none());
         // object missing at destination -> no skip
         let file = source_file(5, 1_700_000_000_000);
         assert!(metadata_skip_record(
-            &test_plan(), &store, "", "", Some(&prev), &HashSet::new(), None, &file
+            &test_plan(), &store, "", "", Some(&prev), &HashMap::new(), None, &file, false
+        )
+        .is_none());
+        // stored object truncated (size mismatch) -> no skip
+        let truncated: HashMap<String, u64> =
+            [("docs/a.txt".to_string(), 2)].into_iter().collect();
+        assert!(metadata_skip_record(
+            &test_plan(), &store, "", "", Some(&prev), &truncated, None, &file, false
         )
         .is_none());
         // no previous record -> no skip
         assert!(metadata_skip_record(
-            &test_plan(), &store, "", "", None, &existing, None, &file
+            &test_plan(), &store, "", "", None, &existing, None, &file, false
         )
         .is_none());
+    }
+
+    #[test]
+    fn stored_size_ok_plain_exact_and_encrypted_range() {
+        let mut plan = test_plan();
+        assert!(stored_size_ok(&plan, 100, 100));
+        assert!(!stored_size_ok(&plan, 100, 99));
+        assert!(!stored_size_ok(&plan, 100, 101));
+        plan.encrypt = true;
+        // Ciphertext is larger than plaintext by header/tag overhead.
+        assert!(stored_size_ok(&plan, 1000, 1000 + 300));
+        assert!(stored_size_ok(&plan, 0, 300));
+        // Truncated ciphertext is below the plaintext size: reject.
+        assert!(!stored_size_ok(&plan, 1000, 500));
+        // Absurdly larger than any age overhead: reject.
+        assert!(!stored_size_ok(&plan, 1000, 1000 + 100_000));
+    }
+
+    #[test]
+    fn load_manifest_rejects_path_traversal_records() {
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-traversal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FolderStore::new(dir).unwrap();
+        let cases: Vec<Record> = vec![
+            Record { rel: "../evil.txt".into(), name: "../evil.txt".into(), ..rec("Files/a") },
+            Record { rel: "/abs/evil.txt".into(), name: "/abs/evil.txt".into(), ..rec("Files/a") },
+            Record { rel: "Files/../evil.txt".into(), name: "x".into(), ..rec("Files/a") },
+            Record { rel: "".into(), name: "x".into(), ..rec("Files/a") },
+            Record { rel: "Files/a".into(), name: "".into(), ..rec("Files/a") },
+            Record {
+                ref_key: Some("../../etc/passwd".into()),
+                ..rec("Files/a")
+            },
+            Record {
+                ref_key: Some("/etc/passwd".into()),
+                ..rec("Files/a")
+            },
+        ];
+        for (i, bad) in cases.iter().enumerate() {
+            let run_id = format!("badrun{i}");
+            let bytes = records_to_bytes(std::slice::from_ref(bad)).unwrap();
+            store
+                .put_bytes(&manifest_key(&run_id, Mode::Snapshot, false), &bytes)
+                .unwrap();
+            let loaded = load_manifest(&store, &run_id, Mode::Snapshot, false, None);
+            assert!(loaded.is_err(), "case {i} must be rejected: {bad:?}");
+            let msg = format!("{:#}", loaded.unwrap_err());
+            assert!(msg.contains("invalid manifest path"), "case {i}: {msg}");
+        }
+        // A well-formed record still loads.
+        let bytes = records_to_bytes(&[rec("Files/ok.txt")]).unwrap();
+        store
+            .put_bytes(&manifest_key("goodrun", Mode::Snapshot, false), &bytes)
+            .unwrap();
+        assert!(load_manifest(&store, "goodrun", Mode::Snapshot, false, None)
+            .unwrap()
+            .is_some());
     }
 
     fn rec(rel: &str) -> Record {

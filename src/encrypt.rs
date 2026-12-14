@@ -272,10 +272,13 @@ pub fn decrypt_file_progress(
     dst: &Path,
     on_progress: Option<crate::dest::ProgressHandle>,
 ) -> Result<()> {
-    let tmp = dst.with_extension(format!("ripcord-dec-tmp-{}", std::process::id()));
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (tmp, mut output) = crate::dest::create_temp_sibling(&parent, ".ripcord-dec-tmp-")?;
     let result = (|| -> Result<()> {
-        let mut output = std::fs::File::create(&tmp)
-            .with_context(|| format!("cannot create {}", tmp.display()))?;
         decrypt_to_writer(passphrase, src, &mut output, on_progress, decrypt_max_log_n())?;
         Ok(())
     })();
@@ -468,6 +471,29 @@ for name in sorted(os.listdir(root)):
 def decrypt_age(src, dst):
     subprocess.run(["age", "-d", "-o", dst, src], check=True)
 
+def safe_join(base, rel):
+    # Manifest fields are untrusted input (the backup may have been
+    # tampered with): never let a path escape its base directory.
+    if not rel or os.path.isabs(rel):
+        raise ValueError(f"unsafe path: {rel!r}")
+    parts = rel.split("/")
+    if any(p in ("", "..") for p in parts):
+        raise ValueError(f"unsafe path: {rel!r}")
+    dest = os.path.normpath(os.path.join(base, *parts))
+    base_abs = os.path.abspath(base)
+    if os.path.commonpath([base_abs, os.path.abspath(dest)]) != base_abs:
+        raise ValueError(f"path escapes base: {rel!r}")
+    return dest
+
+# Candidate roots for "ref" keys (destination-relative, e.g.
+# "<older-run>/data/<hex>"): the script directory itself (incremental
+# layout: script at the backup root) and its parent (snapshot layout:
+# script inside <root>/<run>/, refs relative to <root>/).
+backup_roots = []
+for cand in (root, os.path.dirname(root)):
+    if cand and cand not in backup_roots:
+        backup_roots.append(cand)
+
 errors = 0
 for manifest in manifests:
     run_dir = os.path.dirname(manifest)
@@ -485,23 +511,44 @@ for manifest in manifests:
                     print(f"SKIPPED (error during backup): {entry.get('rel')}", file=sys.stderr)
                     errors += 1
                     continue
+                rel = entry.get("rel") or ""
                 name = entry.get("name")
-                if not name:
+                if not name or "/" in name or name in (".", ".."):
+                    print(f"ERROR unsafe or missing object name for {rel!r}", file=sys.stderr)
+                    errors += 1
+                    continue
+                try:
+                    dest = safe_join(out, rel)
+                except ValueError as exc:
+                    print(f"ERROR {exc}", file=sys.stderr)
+                    errors += 1
                     continue
                 ref = entry.get("ref")
+                src = None
                 if ref:
-                    src = os.path.join(root, ref)
-                else:
-                    src = os.path.join(run_dir, "data", name)
-                if not os.path.isfile(src):
-                    # Fall back to the newest run that contains the object.
-                    src = os.path.join(data_dir, name)
-                dest = os.path.join(out, entry["rel"])
+                    for cand in backup_roots:
+                        try:
+                            candpath = safe_join(cand, ref)
+                        except ValueError:
+                            continue
+                        if os.path.isfile(candpath):
+                            src = candpath
+                            break
+                if src is None:
+                    for cand_dir in [run_dir] + backup_roots:
+                        candpath = os.path.join(cand_dir, "data", name)
+                        if os.path.isfile(candpath):
+                            src = candpath
+                            break
+                if src is None:
+                    print(f"ERROR missing object for {rel} (name={name})", file=sys.stderr)
+                    errors += 1
+                    continue
                 os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
                 try:
                     decrypt_age(src, dest)
                 except subprocess.CalledProcessError:
-                    print(f"ERROR decrypting {entry['rel']}", file=sys.stderr)
+                    print(f"ERROR decrypting {rel}", file=sys.stderr)
                     errors += 1
     finally:
         os.unlink(tmp_path)

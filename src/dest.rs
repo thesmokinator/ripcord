@@ -31,6 +31,60 @@ pub(crate) fn ensure_complete_download(
     }
 }
 
+/// Random u64 for unpredictable temporary names: `/dev/urandom`
+/// where available, with a time/pid/counter mix as fallback.
+pub(crate) fn random_u64() -> u64 {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            let mut buf = [0u8; 8];
+            if f.read_exact(&mut buf).is_ok() {
+                return u64::from_le_bytes(buf);
+            }
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ (std::process::id() as u64).rotate_left(32) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// Creates a uniquely-named sibling temporary file with `O_EXCL`
+/// semantics (never follows a pre-planted symlink) and owner-only
+/// permissions on Unix. Returns the path and the open file.
+pub(crate) fn create_temp_sibling(dir: &Path, prefix: &str) -> Result<(PathBuf, File)> {
+    for _ in 0..100 {
+        let path = dir.join(format!("{}{}-{:016x}", prefix, std::process::id(), random_u64()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("cannot create temporary file in {}", dir.display()))
+            }
+        }
+    }
+    bail!("cannot create a unique temporary file in {}", dir.display())
+}
+
+/// A currently-unused sibling temporary path (for hard-link targets,
+/// which must not exist yet).
+pub(crate) fn temp_sibling_path(dir: &Path, prefix: &str) -> PathBuf {
+    dir.join(format!("{}{}-{:016x}", prefix, std::process::id(), random_u64()))
+}
+
 /// Default encrypted upload via a temporary staging file, removed on
 /// every path (success or failure) so interrupted runs cannot leak
 /// full-size ciphertext copies.
@@ -42,11 +96,8 @@ fn put_encrypted_staged<T: Store + ?Sized>(
     mtime: Option<std::time::SystemTime>,
     on_progress: Option<ProgressHandle>,
 ) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let staged = std::env::temp_dir()
-        .join(format!("ripcord-enc-{}-{n}", std::process::id()));
+    let (staged, created) = create_temp_sibling(&std::env::temp_dir(), "ripcord-enc-")?;
+    drop(created);
     let result = (|| {
         crate::encrypt::encrypt_file(passphrase, src, &staged)?;
         if let Some(cb) = &on_progress {
@@ -260,20 +311,34 @@ impl Store for FolderStore {
 
     fn put_file(&self, rel: &str, local: &Path, mtime: Option<std::time::SystemTime>) -> Result<()> {
         let dest = self.path(rel)?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+        let parent = dest
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&parent)?;
+        // Write to a uniquely-named sibling temp file (O_EXCL,
+        // owner-only), then rename: atomic on the same filesystem
+        // and safe against interruption mid-copy. The temp file is
+        // removed on every failure path.
+        let (tmp, mut out) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
+        let result = (|| -> Result<()> {
+            let mut input = File::open(local)
+                .with_context(|| format!("cannot open {}", local.display()))?;
+            std::io::copy(&mut input, &mut out)
+                .with_context(|| format!("cannot copy {} -> {}", local.display(), dest.display()))?;
+            out.sync_all()?;
+            drop(out);
+            if let Some(t) = mtime {
+                set_file_mtime(&tmp, t);
+            }
+            std::fs::rename(&tmp, &dest)
+                .with_context(|| format!("cannot finalize {}", dest.display()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        // Write to a sibling temp file, then rename: atomic on the same
-        // filesystem and safe against interruption mid-copy.
-        let tmp = dest.with_extension(format!("ripcord-tmp-{}", std::process::id()));
-        std::fs::copy(local, &tmp)
-            .with_context(|| format!("cannot copy {} -> {}", local.display(), dest.display()))?;
-        if let Some(t) = mtime {
-            set_file_mtime(&tmp, t);
-        }
-        std::fs::rename(&tmp, &dest)
-            .with_context(|| format!("cannot finalize {}", dest.display()))?;
-        Ok(())
+        result
     }
 
     fn put_encrypted_stream(
@@ -287,13 +352,13 @@ impl Store for FolderStore {
         // Stream-encrypt straight into a sibling temp file (no second
         // full-size staging copy), then rename atomically.
         let dest = self.path(rel)?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = dest.with_extension(format!("ripcord-tmp-{}", std::process::id()));
+        let parent = dest
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&parent)?;
+        let (tmp, mut out) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
         let result = (|| -> Result<()> {
-            let mut out = std::fs::File::create(&tmp)
-                .with_context(|| format!("cannot create {}", tmp.display()))?;
             let mut cb = |v: u64| {
                 if let Some(f) = &on_progress {
                     f(v);
@@ -317,17 +382,23 @@ impl Store for FolderStore {
 
     fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<()> {
         let dest = self.path(rel)?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = dest.with_extension(format!("ripcord-tmp-{}", std::process::id()));
-        {
-            let mut f = std::fs::File::create(&tmp)?;
+        let parent = dest
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&parent)?;
+        let (tmp, mut f) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
+        let result = (|| -> Result<()> {
             f.write_all(bytes)?;
             f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &dest)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, &dest)?;
-        Ok(())
+        result
     }
 
     fn get_bytes(&self, rel: &str) -> Result<Option<Vec<u8>>> {
@@ -397,22 +468,66 @@ impl Store for FolderStore {
     }
 
     fn copy(&self, src_rel: &str, dst_rel: &str) -> Result<()> {
+        use std::io::{Read, Write};
         let src = self.path(src_rel)?;
         let dst = self.path(dst_rel)?;
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if dst.exists() {
-            return Ok(());
-        }
-        match std::fs::hard_link(&src, &dst) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                std::fs::copy(&src, &dst)
-                    .with_context(|| format!("cannot copy {} -> {}", src.display(), dst.display()))?;
-                Ok(())
+        let parent = dst
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&parent)?;
+        // Overwrite semantics, atomically: link or copy to a unique
+        // sibling temp file, then rename over the destination. An
+        // existing destination is never silently kept (mirrored
+        // deletions rely on the new copy being complete before the
+        // source is deleted), and an interrupted copy never leaves
+        // a partial file at the destination.
+        for _ in 0..10 {
+            let tmp = temp_sibling_path(&parent, ".ripcord-link-");
+            if std::fs::symlink_metadata(&tmp).is_ok() {
+                continue;
+            }
+            match std::fs::hard_link(&src, &tmp) {
+                Ok(()) => {
+                    return std::fs::rename(&tmp, &dst).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp);
+                        anyhow::Error::new(e).context(format!(
+                            "cannot copy {} -> {}",
+                            src.display(),
+                            dst.display()
+                        ))
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
             }
         }
+        let (tmp, mut out) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
+        let result = (|| -> Result<()> {
+            let mut input = File::open(&src)
+                .with_context(|| format!("cannot copy {} -> {}", src.display(), dst.display()))?;
+            let mut buf = [0u8; 256 * 1024];
+            loop {
+                let n = input.read(&mut buf).with_context(|| {
+                    format!("cannot copy {} -> {}", src.display(), dst.display())
+                })?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n]).with_context(|| {
+                    format!("cannot copy {} -> {}", src.display(), dst.display())
+                })?;
+            }
+            out.sync_all()?;
+            drop(out);
+            std::fs::rename(&tmp, &dst)
+                .with_context(|| format!("cannot copy {} -> {}", src.display(), dst.display()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     fn is_folder(&self) -> bool {
@@ -666,6 +781,17 @@ mod tests {
         store.download_to_progress("big.bin", &dest, Some(cb)).unwrap();
         assert_eq!(seen.load(AtomicOrdering::Relaxed), payload.len() as u64);
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[test]
+    fn folder_copy_overwrites_existing_destination() {
+        let root = tempdir("copyoverwrite");
+        let store = FolderStore::new(root.clone()).unwrap();
+        store.put_bytes("src.txt", b"new-content").unwrap();
+        store.put_bytes("dst.txt", b"old").unwrap();
+        store.copy("src.txt", "dst.txt").unwrap();
+        assert_eq!(std::fs::read(root.join("dst.txt")).unwrap(), b"new-content");
+        assert_eq!(std::fs::read(root.join("src.txt")).unwrap(), b"new-content");
     }
 
     #[test]
