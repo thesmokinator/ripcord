@@ -6,7 +6,6 @@
 //! interruption, and optional age encryption of names and contents.
 
 use ripcord::{config, run};
-use ripcord::photos;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -120,12 +119,6 @@ enum Command {
     },
     /// List configured destinations and plans.
     List,
-    /// Build the macOS Photos helper app bundle (owns Photos TCC consent).
-        HelperApp {
-        /// Output directory for RipcordHelper.app.
-        #[arg(long, default_value = ".")]
-        out: PathBuf,
-    },
 }
 
 fn load_cfg(cli: &Cli) -> Result<(config::Config, PathBuf)> {
@@ -441,22 +434,6 @@ fn real_main() -> Result<std::process::ExitCode> {
                     println!("dry run: nothing deleted (pass --yes to apply)");
                 }
             }
-            Ok(std::process::ExitCode::SUCCESS)
-        }
-                Command::HelperApp { out } => {
-            let configured = if cli.config.is_some() {
-                let (cfg, _) = load_cfg(&cli)?;
-                cfg.settings.photos_helper_path.clone()
-            } else {
-                None
-            };
-            let app = photos::create_helper_app(out, configured.as_deref())?;
-            println!("created {}", app.display());
-            println!(
-                "next: run {} once, grant Photos access in System Settings > Privacy & Security > Photos, \
-                 then set settings.photos_helper_path to Contents/MacOS/RipcordHelper inside the bundle",
-                app.join("Contents/MacOS/RipcordHelper").display()
-            );
             Ok(std::process::ExitCode::SUCCESS)
         }
     }

@@ -191,10 +191,6 @@ impl Plan {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Path of the compiled Photos exporter helper binary. When unset,
-    /// ripcord compiles (and caches) its embedded Swift helper.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photos_helper_path: Option<PathBuf>,
     /// Default iCloud download timeout per file (seconds, default 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_timeout_secs: Option<u64>,

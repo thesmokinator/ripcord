@@ -3,10 +3,9 @@
 //! PhotoKit has no usable Rust binding surface for asset-resource
 //! downloads, so ripcord ships a small embedded Swift exporter built on
 //! `PHAssetResourceManager`. The helper is compiled once with `swiftc`
-//! and cached under `~/.cache/ripcord/`; a configured
-//! `settings.photos_helper_path` (typically the binary inside a bundle
-//! created by `ripcord helper-app`, which owns the Photos TCC consent)
-//! takes precedence.
+//! and cached under `~/.cache/ripcord/`. On the first Photos run macOS
+//! asks for Photos permission for the terminal (or other process)
+//! running ripcord; that process owns the TCC consent.
 //!
 //! Exported originals are staged in a temporary directory and deleted
 //! as the engine copies them. This needs temporary disk roughly equal to
@@ -164,13 +163,7 @@ struct ExportEntry {
 }
 
 /// Compiles (or reuses) the Swift Photos exporter and returns its path.
-pub fn ensure_exporter(configured: Option<&Path>) -> Result<PathBuf> {
-    if let Some(p) = configured {
-        if p.exists() {
-            return Ok(p.to_path_buf());
-        }
-        anyhow::bail!("configured photos_helper_path {} does not exist", p.display());
-    }
+pub fn ensure_exporter() -> Result<PathBuf> {
             {
         let cache = cache_dir().join("photo-exporter");
         if cache.exists() {
@@ -255,8 +248,6 @@ fn safe_staged_path(staging: &Path, file: &Path) -> Option<PathBuf> {
 
 /// The Photos source provider.
 pub struct PhotosProvider {
-    /// Configured helper path, if any.
-    pub helper_path: Option<PathBuf>,
     /// Suppress progress-style stderr output from the exporter run.
     pub quiet: bool,
     /// Staging directory created by the last export run; removed
@@ -268,12 +259,12 @@ pub struct PhotosProvider {
 
 impl PhotosProvider {
     /// Creates a provider.
-    pub fn new(helper_path: Option<PathBuf>, quiet: bool) -> Self {
-        PhotosProvider { helper_path, quiet, staging: std::sync::Mutex::new(None) }
+    pub fn new(quiet: bool) -> Self {
+        PhotosProvider { quiet, staging: std::sync::Mutex::new(None) }
     }
 
         fn run_export(&self) -> std::result::Result<PathBuf, String> {
-        let exporter = ensure_exporter(self.helper_path.as_deref()).map_err(|e| format!("{e:#}"))?;
+        let exporter = ensure_exporter().map_err(|e| format!("{e:#}"))?;
         let staging = std::env::temp_dir().join(format!(
             "ripcord-photos-{}-{:016x}",
             std::process::id(),
@@ -412,60 +403,6 @@ impl SourceProvider for PhotosProvider {
     }
 }
 
-/// Creates a `RipcordHelper.app` bundle embedding the compiled exporter.
-/// The bundle owns the Photos TCC consent: run its executable once and
-/// grant access in System Settings, then point
-/// `settings.photos_helper_path` at `Contents/MacOS/RipcordHelper`.
-pub fn create_helper_app(out_dir: &Path, configured: Option<&Path>) -> Result<PathBuf> {
-    let exporter = ensure_exporter(configured)?;
-    let app = out_dir.join("RipcordHelper.app");
-    let macos = app.join("Contents/MacOS");
-    let resources = app.join("Contents/Resources");
-    std::fs::create_dir_all(&macos)?;
-    std::fs::create_dir_all(&resources)?;
-    let dest_bin = macos.join("RipcordHelper");
-    std::fs::copy(&exporter, &dest_bin)
-        .with_context(|| format!("cannot copy exporter to {}", dest_bin.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest_bin, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let plist = r##"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//Encoding//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>RipcordHelper</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.ripcord.helper</string>
-    <key>CFBundleName</key>
-    <string>Ripcord Helper</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSPhotoLibraryUsageDescription</key>
-    <string>Ripcord accesses your Photos library to back up the original photos and videos.</string>
-</dict>
-</plist>
-"##;
-    std::fs::write(app.join("Contents/Info.plist"), plist)?;
-    // Best-effort ad-hoc signing; a failure only affects TCC attribution.
-    let _ = std::process::Command::new("/usr/bin/codesign")
-        .arg("--force")
-        .arg("--sign")
-        .arg("-")
-        .arg("--deep")
-        .arg(&app)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    Ok(app)
-}
 
 #[cfg(test)]
 mod tests {

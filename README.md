@@ -95,7 +95,6 @@ ripcord restore --plan <name> --run <id> --out <dir>
 ripcord restore --plan <name> --out <dir> --check    # hash each restored file vs manifest SHA-256
 ripcord prune --plan <name> --keep-last 7 --keep-daily 14          # dry run
 ripcord prune --plan <name> --keep-last 7 --keep-daily 14 --yes    # apply
-ripcord helper-app --out ~/Applications             # macOS Photos TCC bundle
 ```
 
 Global flags: `--config <path>`, `--json` (machine-readable stdout; progress stays on stderr), `--quiet`.
@@ -159,15 +158,7 @@ Any failure becomes an `error` manifest record, is shown immediately, and is sum
 
 ## Photos and TCC (macOS)
 
-PhotoKit export is done by a small embedded Swift helper, compiled on first use. macOS may attribute the Photos permission to your terminal; to own the consent explicitly, build the helper bundle, run it once, and grant access in System Settings > Privacy & Security > Photos:
-
-```sh
-ripcord helper-app --out ~/Applications
-~/Applications/RipcordHelper.app/Contents/MacOS/RipcordHelper --out /tmp/x
-# then in config.toml:
-# [settings]
-# photos_helper_path = "/Users/you/Applications/RipcordHelper.app/Contents/MacOS/RipcordHelper"
-```
+PhotoKit export is done by a small embedded Swift helper, compiled on first use and cached under `~/.cache/ripcord/`. On the first Photos run, macOS asks for Photos permission for the terminal (or other process) running ripcord: grant it in System Settings > Privacy & Security > Photos. The permission is attributed to that terminal, so Photos runs should be launched from a terminal that has it (and re-granted if you switch terminals). The exporter only reads asset resources; it never writes to the Photos library.
 
 **Staging note:** the exporter writes every original to a temporary directory under `$TMPDIR` first, together with its manifest; ripcord then uploads one asset at a time and deletes each staged file right after it is stored. Temporary disk use therefore starts at roughly the size of the whole export and shrinks during the upload. If a run is interrupted, staged files that were not yet uploaded remain in `$TMPDIR` until the next run or a manual cleanup.
 

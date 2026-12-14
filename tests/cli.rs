@@ -625,6 +625,39 @@ fn cli_restore_all_continues_past_a_failing_plan() {
 }
 
 #[test]
+fn cli_settings_reject_removed_photos_helper_path() {
+    // The helper-app bundle was removed: Photos consent is granted
+    // to the terminal. A stale photos_helper_path setting must fail
+    // loudly (unknown field) instead of being silently ignored.
+    let root = tempdir("nohelperpath");
+    let cfg = root.join("config.toml");
+    write(
+        &cfg,
+        "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"/tmp/x\"\n\
+         [[plans]]\nname = \"p\"\ndestination = \"d\"\nmode = \"snapshot\"\nencrypt = false\nsources = [\"photos\"]\n\
+         [settings]\nphotos_helper_path = \"/Applications/RipcordHelper.app/Contents/MacOS/RipcordHelper\"\n",
+    );
+    let out = run(&["--config", cfg.to_str().unwrap(), "list"]);
+    assert!(!out.status.success(), "removed setting must fail loading");
+    assert!(
+        stderr(&out).contains("photos_helper_path"),
+        "error must name the removed field: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn cli_helper_app_subcommand_is_gone() {
+    let out = run(&["helper-app", "--help"]);
+    assert!(!out.status.success(), "helper-app subcommand must not exist");
+    let err = stderr(&out);
+    assert!(
+        err.contains("helper-app"),
+        "error must name the removed subcommand: {err}"
+    );
+}
+
+#[test]
 fn cli_init_writes_sample_config() {
     let root = tempdir("init");
     let cfg = root.join("nested/config.toml");

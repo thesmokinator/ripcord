@@ -366,10 +366,7 @@ pub fn build_providers<'a>(
     let mut providers: Vec<Box<dyn SourceProvider>> = Vec::new();
     for name in &plan.sources {
         match name.as_str() {
-            "photos" => providers.push(Box::new(crate::photos::PhotosProvider::new(
-                cfg.settings.photos_helper_path.clone(),
-                quiet,
-            ))),
+            "photos" => providers.push(Box::new(crate::photos::PhotosProvider::new(quiet))),
             "icloud-drive" => providers.push(Box::new(ICloudDriveProvider::new(
                 &home,
                 timeout,
