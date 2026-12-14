@@ -438,6 +438,73 @@ fn cli_restore_check_detects_corruption() {
 }
 
 #[test]
+fn cli_restore_continues_after_failure_and_reports_summary() {
+    std::env::set_var("RIPCORD_CLI_RESTORE_PASS", "cli-restore-passphrase");
+    let root = tempdir("restorecontinue");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("a.txt"), "alpha");
+    write(&src.join("b.txt"), "beta!");
+    write(&src.join("c.txt"), "gamma");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"enc\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = true\npassphrase_env = \"RIPCORD_CLI_RESTORE_PASS\"\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+    let out = run(&["--config", cfg.to_str().unwrap(), "run", "--plan", "enc"]);
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    // Corrupt one ciphertext object (which plaintext it maps to is
+    // hidden by design; exactly one restored file must be missing).
+    let object = std::fs::read_dir(dest.join("data"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .next()
+        .expect("a ciphertext object");
+    let mut bytes = std::fs::read(&object).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&object, &bytes).unwrap();
+
+    let restored = root.join("restored");
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "restore",
+        "--plan",
+        "enc",
+        "--out",
+        restored.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success(), "restore must exit non-zero when a file fails");
+    let err = stderr(&out);
+    // It must not abort at the bad file: the other two are restored
+    // and a final summary is printed before the fatal error.
+    assert!(err.contains("restored 2/3"), "missing final summary: {err}");
+    assert!(err.contains("restore failed: 1 problem"), "missing failure summary: {err}");
+    assert!(err.contains("key=data/"), "missing key diagnostics: {err}");
+    assert!(err.contains("origin_run="), "missing origin diagnostics: {err}");
+
+    let restored_files: Vec<_> = std::fs::read_dir(restored.join("docs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(restored_files.len(), 2, "exactly the two intact files must be restored");
+    // The failed file must not leave a partial output behind.
+    for entry in &restored_files {
+        let content = std::fs::read(entry.path()).unwrap();
+        assert!(!content.is_empty(), "partial output left behind: {:?}", entry.path());
+    }
+}
+
+#[test]
 fn cli_init_writes_sample_config() {
     let root = tempdir("init");
     let cfg = root.join("nested/config.toml");

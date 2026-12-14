@@ -16,6 +16,108 @@ use std::path::{Path, PathBuf};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Default scrypt work factor (`log_n`, `N = 2^log_n`) for objects we
+/// encrypt. Deliberately fixed instead of age's machine-measured
+/// ~1-second target: a measured factor chosen under load can exceed
+/// what a later, unloaded process accepts under age's measured
+/// decryption cap (target+4), making our own backup undecryptable.
+/// 18 costs ~0.4 s and ~256 MiB on a current machine and is accepted
+/// by vanilla age decryption virtually everywhere. Override with
+/// `RIPCORD_ENCRYPT_LOG_N` (clamped 10..=24).
+pub const DEFAULT_ENCRYPT_LOG_N: u8 = 18;
+
+/// Default maximum scrypt work factor accepted when decrypting.
+/// Objects encrypted before the deterministic factor above may carry
+/// a higher measured factor; 24 (~16 GiB, ~30 s) covers legacy
+/// objects from this machine. Override with
+/// `RIPCORD_MAX_WORK_FACTOR` (clamped 10..=30) — raising it on a file
+/// that needs more RAM than the machine has will simply fail.
+pub const DEFAULT_MAX_DECRYPT_LOG_N: u8 = 24;
+
+/// Resolves a work-factor env value: parse, fall back to `default`,
+/// clamp into `min..=max`.
+fn parse_work_factor(value: Option<&str>, default: u8, min: u8, max: u8) -> u8 {
+    // Parse wide then clamp: "999" must clamp to max, not fall back
+    // to the default via u8 overflow.
+    value
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(default as i64)
+        .clamp(min as i64, max as i64) as u8
+}
+
+/// Encryption work factor from `RIPCORD_ENCRYPT_LOG_N`.
+fn encrypt_log_n() -> u8 {
+    parse_work_factor(
+        std::env::var("RIPCORD_ENCRYPT_LOG_N").ok().as_deref(),
+        DEFAULT_ENCRYPT_LOG_N,
+        10,
+        24,
+    )
+}
+
+/// Decryption cap from `RIPCORD_MAX_WORK_FACTOR`.
+fn decrypt_max_log_n() -> u8 {
+    parse_work_factor(
+        std::env::var("RIPCORD_MAX_WORK_FACTOR").ok().as_deref(),
+        DEFAULT_MAX_DECRYPT_LOG_N,
+        10,
+        30,
+    )
+}
+
+/// Human-readable approximate scrypt RAM for a work factor
+/// (`128 * r * N` bytes with r=8, i.e. `2^(log_n-20)` GiB).
+fn scrypt_ram_gib(log_n: u8) -> String {
+    let gib = (1u64 << log_n.saturating_sub(20)) as f64
+        + if log_n < 20 {
+            (1u64 << log_n) as f64 / (1u64 << 20) as f64
+        } else {
+            0.0
+        };
+    if gib >= 1.0 {
+        format!("{gib:.0} GiB")
+    } else {
+        format!("{gib:.2} GiB")
+    }
+}
+
+/// Builds an age encryptor for `passphrase` with the deterministic
+/// configured work factor (see `DEFAULT_ENCRYPT_LOG_N`).
+fn passphrase_encryptor(passphrase: &str) -> Result<age::Encryptor> {
+    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
+    let mut recipient = age::scrypt::Recipient::new(secret);
+    recipient.set_work_factor(encrypt_log_n());
+    Ok(age::Encryptor::with_recipients(
+        std::iter::once(&recipient as &dyn age::Recipient),
+    )?)
+}
+
+/// Extracts the scrypt `log_n` from an age header in `bytes`
+/// (`-> scrypt <salt> <log_n>` stanza), when present.
+fn scrypt_log_n_from_bytes(bytes: &[u8]) -> Option<u8> {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        if line.starts_with("-> scrypt ") {
+            return line.split_whitespace().nth(3)?.parse().ok();
+        }
+        if line.starts_with("--- ") {
+            break;
+        }
+    }
+    None
+}
+
+/// Returns the scrypt work factor recorded in the age file at `src`
+/// (its header is plaintext), or `None` if `src` is not an age file
+/// with a scrypt stanza in the first chunk of the file.
+pub fn age_scrypt_log_n(src: &Path) -> Option<u8> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(src).ok()?;
+    let mut buf = [0u8; 8192];
+    let n = f.read(&mut buf).ok()?;
+    scrypt_log_n_from_bytes(&buf[..n])
+}
+
 /// Derives the HMAC key used for encrypted object names from the plan
 /// passphrase. Domain-separated so it never collides with other uses.
 fn hmac_key(passphrase: &str) -> Vec<u8> {
@@ -37,8 +139,7 @@ pub fn encrypted_name(passphrase: &str, rel_path: &Path) -> String {
 
 /// Encrypts the contents of `src` to `dst` using age (scrypt passphrase).
 pub fn encrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
-    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let encryptor = age::Encryptor::with_user_passphrase(secret);
+    let encryptor = passphrase_encryptor(passphrase)?;
     let mut input = std::fs::File::open(src)
         .with_context(|| format!("cannot open {} for encryption", src.display()))?;
     let mut output = std::fs::File::create(dst)
@@ -61,8 +162,7 @@ pub fn encrypt_streaming<W: Write>(
     writer: &mut W,
     mut on_progress: Option<&mut dyn FnMut(u64)>,
 ) -> Result<u64> {
-    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let encryptor = age::Encryptor::with_user_passphrase(secret);
+    let encryptor = passphrase_encryptor(passphrase)?;
     let mut input = std::fs::File::open(src)
         .with_context(|| format!("cannot open {} for encryption", src.display()))?;
     let mut wrapped = encryptor
@@ -90,25 +190,57 @@ pub fn decrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
     decrypt_file_progress(passphrase, src, dst, None)
 }
 
+/// Builds the excessive-work diagnostic for a refused scrypt
+/// decryption, naming the required/effective work factors and the
+/// approximate RAM the required factor needs.
+fn excessive_work_message(required: u8, max_log_n: u8) -> String {
+    let ram = scrypt_ram_gib(required);
+    if required > max_log_n {
+        format!(
+            "excessive scrypt work factor log_n={required} exceeds maximum {max_log_n} \
+             (approximate RAM {ram}); if this is your own backup set \
+             RIPCORD_MAX_WORK_FACTOR={required} to allow it"
+        )
+    } else {
+        format!(
+            "excessive scrypt work factor log_n={required} (maximum allowed {max_log_n}, \
+             approximate RAM {ram}); decryption was refused"
+        )
+    }
+}
+
 /// Decrypts an age file at `src` into `writer`, streaming from disk
 /// (the decryptor reads the file directly) so memory use is bounded
-/// regardless of object size. Returns plaintext bytes produced and
-/// reports the cumulative count through `on_progress`.
+/// regardless of object size (the scrypt parameters themselves are
+/// the only large allocation, bounded by `max_log_n`). Returns
+/// plaintext bytes produced and reports the cumulative count through
+/// `on_progress`.
 fn decrypt_to_writer<W: Write>(
     passphrase: &str,
     src: &Path,
     writer: &mut W,
     on_progress: Option<crate::dest::ProgressHandle>,
+    max_log_n: u8,
 ) -> Result<u64> {
     use std::io::Read;
+    let required = age_scrypt_log_n(src);
     let input = std::fs::File::open(src)
         .with_context(|| format!("cannot open {} for decryption", src.display()))?;
     let decryptor = age::Decryptor::new(input).context("not an age file")?;
     let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let identity = age::scrypt::Identity::new(secret);
+    let mut identity = age::scrypt::Identity::new(secret);
+    identity.set_max_work_factor(max_log_n);
     let mut reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .context("age decryption failed (wrong passphrase?)")?;
+        .map_err(|e| match required {
+            Some(req)
+                if matches!(e, age::DecryptError::ExcessiveWork { .. }) =>
+            {
+                anyhow::anyhow!("{}", excessive_work_message(req, max_log_n))
+            }
+            _ => anyhow::Error::new(e)
+                .context("age decryption failed (wrong passphrase?)"),
+        })?;
     let mut buf = [0u8; 256 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -130,16 +262,34 @@ fn decrypt_to_writer<W: Write>(
 /// Decrypts an age file at `src` to `dst`, reporting cumulative
 /// plaintext bytes written through `on_progress` as chunks are
 /// produced (live per-file restore progress for encrypted objects).
+/// The plaintext is written to a sibling temporary file and renamed
+/// over `dst` only on complete success: a failed decryption never
+/// leaves a partial (or empty) file at `dst`, and never clobbers a
+/// previously restored good copy.
 pub fn decrypt_file_progress(
     passphrase: &str,
     src: &Path,
     dst: &Path,
     on_progress: Option<crate::dest::ProgressHandle>,
 ) -> Result<()> {
-    let mut output = std::fs::File::create(dst)
-        .with_context(|| format!("cannot create {}", dst.display()))?;
-    decrypt_to_writer(passphrase, src, &mut output, on_progress)?;
-    Ok(())
+    let tmp = dst.with_extension(format!("ripcord-dec-tmp-{}", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut output = std::fs::File::create(&tmp)
+            .with_context(|| format!("cannot create {}", tmp.display()))?;
+        decrypt_to_writer(passphrase, src, &mut output, on_progress, decrypt_max_log_n())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            std::fs::rename(&tmp, dst)
+                .with_context(|| format!("cannot finalize {}", dst.display()))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// Streaming writer feeding a SHA-256 hasher (for deep verification
@@ -171,14 +321,13 @@ pub fn decrypt_file_sha256(
 ) -> Result<String> {
     use sha2::Digest as _;
     let mut writer = HashWriter { hasher: Sha256::new() };
-    decrypt_to_writer(passphrase, src, &mut writer, on_progress)?;
+    decrypt_to_writer(passphrase, src, &mut writer, on_progress, decrypt_max_log_n())?;
     Ok(hex::encode(writer.hasher.finalize()))
 }
 
 /// Encrypts an in-memory payload (used for manifests) to bytes.
 pub fn encrypt_bytes(passphrase: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let encryptor = age::Encryptor::with_user_passphrase(secret);
+    let encryptor = passphrase_encryptor(passphrase)?;
     let mut out = Vec::new();
     let mut writer = encryptor.wrap_output(&mut out).context("age encryption setup failed")?;
     writer.write_all(plaintext).context("age encryption failed")?;
@@ -188,12 +337,23 @@ pub fn encrypt_bytes(passphrase: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
 
 /// Decrypts an in-memory age payload to bytes.
 pub fn decrypt_bytes(passphrase: &str, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    let required = scrypt_log_n_from_bytes(ciphertext);
+    let max_log_n = decrypt_max_log_n();
     let decryptor = age::Decryptor::new(ciphertext).context("not an age file")?;
     let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let identity = age::scrypt::Identity::new(secret);
+    let mut identity = age::scrypt::Identity::new(secret);
+    identity.set_max_work_factor(max_log_n);
     let mut reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .context("age decryption failed (wrong passphrase?)")?;
+        .map_err(|e| match required {
+            Some(req)
+                if matches!(e, age::DecryptError::ExcessiveWork { .. }) =>
+            {
+                anyhow::anyhow!("{}", excessive_work_message(req, max_log_n))
+            }
+            _ => anyhow::Error::new(e)
+                .context("age decryption failed (wrong passphrase?)"),
+        })?;
     let mut out = Vec::new();
     reader.read_to_end(&mut out).context("age decryption failed")?;
     Ok(out)
@@ -363,6 +523,78 @@ mod tests {
         assert_ne!(a, c);
         assert!(!a.contains("pdf"));
         assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn encrypted_header_reports_configured_work_factor() {
+        let dir = tempfile_dir();
+        let src = dir.join("wf-plain.txt");
+        let enc = dir.join("wf-enc.age");
+        std::fs::write(&src, b"hello ripcord").unwrap();
+        encrypt_file("correct horse battery staple", &src, &enc).unwrap();
+        // Deterministic: NOT the machine-measured age target (~1s of
+        // work here and now), which varies with load and has made
+        // objects undecryptable under age's measured acceptance cap.
+        assert_eq!(age_scrypt_log_n(&enc), Some(DEFAULT_ENCRYPT_LOG_N));
+        assert_eq!(DEFAULT_ENCRYPT_LOG_N, 18);
+    }
+
+    #[test]
+    fn scrypt_log_n_parses_age_header_and_rejects_plain() {
+        let dir = tempfile_dir();
+        let fake = dir.join("wf-parse-fake.age");
+        std::fs::write(
+            &fake,
+            "age-encryption.org/v1\n-> scrypt abc123def456 21\n--- abc\n",
+        )
+        .unwrap();
+        assert_eq!(age_scrypt_log_n(&fake), Some(21));
+        let plain = dir.join("wf-parse-plain.txt");
+        std::fs::write(&plain, "not an age file").unwrap();
+        assert_eq!(age_scrypt_log_n(&plain), None);
+    }
+
+    #[test]
+    fn decrypt_rejects_work_factor_above_cap_with_diagnostic() {
+        let dir = tempfile_dir();
+        let src = dir.join("cap-plain.txt");
+        let enc = dir.join("cap-enc.age");
+        std::fs::write(&src, b"hello ripcord").unwrap();
+        encrypt_file("pw-cap", &src, &enc).unwrap();
+        let mut sink: Vec<u8> = Vec::new();
+        let err = decrypt_to_writer("pw-cap", &enc, &mut sink, None, 10).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("excessive scrypt work factor"), "{msg}");
+        assert!(msg.contains("log_n=18"), "{msg}");
+        assert!(msg.contains("RIPCORD_MAX_WORK_FACTOR=18"), "{msg}");
+        assert!(msg.contains("GiB"), "{msg}");
+    }
+
+    #[test]
+    fn decrypt_file_progress_removes_partial_output_on_failure() {
+        let dir = tempfile_dir();
+        let src = dir.join("partial-plain.txt");
+        let enc = dir.join("partial-enc.age");
+        let dec = dir.join("partial-dec.txt");
+        std::fs::write(&src, b"hello ripcord, this will be corrupted").unwrap();
+        encrypt_file("pw-partial", &src, &enc).unwrap();
+        let mut bytes = std::fs::read(&enc).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&enc, &bytes).unwrap();
+        assert!(decrypt_file_progress("pw-partial", &enc, &dec, None).is_err());
+        assert!(!dec.exists(), "partial plaintext output must be removed");
+    }
+
+    #[test]
+    fn work_factor_env_resolution_clamps_and_defaults() {
+        assert_eq!(parse_work_factor(None, 18, 10, 24), 18);
+        assert_eq!(parse_work_factor(Some("12"), 18, 10, 24), 12);
+        assert_eq!(parse_work_factor(Some("junk"), 18, 10, 24), 18);
+        assert_eq!(parse_work_factor(Some("999"), 18, 10, 24), 24);
+        assert_eq!(parse_work_factor(Some("1"), 18, 10, 24), 10);
+        assert_eq!(parse_work_factor(None, 24, 10, 30), 24);
+        assert_eq!(parse_work_factor(Some("26"), 24, 10, 30), 26);
     }
 
     #[test]

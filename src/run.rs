@@ -1239,9 +1239,37 @@ fn restore_plan_inner(
                 }
             }
             Err(e) => {
-                progress.error(&rel_out, false, &format!("{e:#}"));
-                let _ = std::fs::remove_dir_all(&stage);
-                return Err(e.context(format!("restoring {}", rec.rel)));
+                // A single bad object must not hide the state of the
+                // rest: report it (with key/origin diagnostics), drop
+                // any partial output, and continue with the next
+                // file. The run still fails at the end (non-zero exit)
+                // if any problem was collected.
+                let origin_run = object_origin_run(plan.mode, &src_key, &root);
+                let diag = format!("key={src_key}, origin_run={origin_run}");
+                let msg = format!("{e:#}");
+                progress.error(&rel_out, false, &format!("{msg} ({diag})"));
+                let kind = if msg.contains("truncated download") {
+                    "truncated_download"
+                } else if msg.contains("excessive scrypt work factor") {
+                    "excessive_work_factor"
+                } else {
+                    "restore_failed"
+                };
+                crate::log::warn(
+                    "restore_failed",
+                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": kind, "error": msg.clone()}),
+                );
+                if !plan.encrypt {
+                    // Plain downloads write straight to the output
+                    // path: remove the partial file so it cannot be
+                    // mistaken for a complete restore. (Encrypted
+                    // decryption is atomic via temp+rename.)
+                    let _ = std::fs::remove_file(&out_path);
+                }
+                problems.push(format!(
+                    "failed to restore {} ({diag}): {msg}",
+                    rec.rel
+                ));
             }
         }
     }
@@ -1272,9 +1300,14 @@ fn restore_plan_inner(
         "restore_done",
         serde_json::json!({"plan": plan.name, "run_id": run_id, "files": count, "bytes": restored_bytes, "check": check, "problems": problems.len()}),
     );
-    if check && !problems.is_empty() {
+    if !problems.is_empty() {
         anyhow::bail!(
-            "restore --check failed: {} problem(s) (see errors above)",
+            "{}: {} problem(s) (see errors above)",
+            if check {
+                "restore --check failed"
+            } else {
+                "restore failed"
+            },
             problems.len()
         );
     }
