@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS-only project: iCloud Drive and Photos exist only on
+        # macOS/iOS, so CI runs on macOS exclusively.
+        os: [macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full fetch: shallow fetch-by-SHA fails on SHA-256 repos
+          # (actions/checkout#1843, still open upstream).
+          fetch-depth: 0
+      - name: Install Rust (stable, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install age (restore-kit test)
+        run: brew install age
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy (warnings denied)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  audit:
+    name: dependency audit
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      - name: Audit dependencies (RustSec advisories)
+        run: cargo audit

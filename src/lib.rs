@@ -4,9 +4,11 @@
 pub mod config;
 pub mod dest;
 pub mod encrypt;
+pub mod log;
 pub mod macos;
 pub mod manifest;
 pub mod photos;
+pub mod progress;
 pub mod run;
 pub mod s3;
 pub mod source;

@@ -23,16 +23,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Parses a mode from its textual representation.
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "snapshot" => Ok(Mode::Snapshot),
-            "incremental" => Ok(Mode::Incremental),
-            "mirrored" => Ok(Mode::Mirrored),
-            other => bail!("unknown mode '{other}' (expected snapshot|incremental|mirrored)"),
-        }
-    }
-
     /// Returns the textual representation of the mode.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -55,7 +45,7 @@ impl Mode {
 
 /// A backup destination.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Destination {
     /// A local folder (attached drive, NAS/SMB/NFS mount, any mounted path).
     Folder {
@@ -120,9 +110,15 @@ impl Destination {
 
 /// An extra folder source, referenced by id from plans.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderSource {
     /// Unique source id referenced by plans.
     pub id: String,
+    /// Legacy field from early sample configs (`kind = "folder"` on
+    /// sources). Accepted for backward compatibility and validated
+    /// to be `"folder"` when present; it carries no meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Folder to back up. Its contents are stored under `<id>/` at the
     /// destination (for encrypted plans, under HMAC names).
     pub path: PathBuf,
@@ -130,6 +126,7 @@ pub struct FolderSource {
 
 /// A backup plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Plan {
     /// Unique plan name.
     pub name: String,
@@ -152,6 +149,19 @@ pub struct Plan {
     /// path: `*` matches any characters except `/`, `**` any characters.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Include dotfiles and dot-directories. By default (`false`, or
+    /// unset) any path component starting with `.` — `.DS_Store` and
+    /// friends — is skipped in every source. `None` falls back to
+    /// `[settings] include_hidden`, then to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_hidden: Option<bool>,
+    /// After a file was materialized from iCloud and stored
+    /// successfully, evict the local copy (`brctl evict`) to reclaim
+    /// disk. Unchanged evicted files are skipped in later runs via
+    /// placeholder metadata, without re-downloading. `None` falls back
+    /// to `[settings] evict_after_copy`, then to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_after_copy: Option<bool>,
     /// Per-plan override of the iCloud download timeout (seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_timeout_secs: Option<u64>,
@@ -179,18 +189,28 @@ impl Plan {
 
 /// Optional global settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Path of the compiled Photos exporter helper binary. When unset,
-    /// ripcord compiles (and caches) its embedded Swift helper.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photos_helper_path: Option<PathBuf>,
     /// Default iCloud download timeout per file (seconds, default 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_timeout_secs: Option<u64>,
+    /// Global default for including dotfiles/dot-directories in plans
+    /// that do not set `include_hidden` themselves (default: skip).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_hidden: Option<bool>,
+    /// Global default for evicting local iCloud copies after a
+    /// successful upload (default: keep local copies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_after_copy: Option<bool>,
+    /// Directory for the operational log file (`ripcord.log`).
+    /// Overrides the platform default; `RIPCORD_LOG_DIR` wins over both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_dir: Option<PathBuf>,
 }
 
 /// The full ripcord configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Destinations.
     pub destinations: Vec<Destination>,
@@ -256,6 +276,11 @@ impl Config {
             if !source_ids.insert(s.id.clone()) {
                 bail!("duplicate or reserved source id '{}'", s.id);
             }
+            if let Some(kind) = &s.kind {
+                if kind != "folder" {
+                    bail!("source '{}': unsupported kind '{kind}' (only \"folder\" exists)", s.id);
+                }
+            }
         }
         let mut plan_names = std::collections::HashSet::new();
         for p in &self.plans {
@@ -304,6 +329,30 @@ impl Config {
         plan.download_timeout_secs
             .or(self.settings.download_timeout_secs)
             .unwrap_or(300)
+    }
+
+    /// Resolves whether a plan includes hidden files: plan override,
+    /// then the global settings default, then `false` (skip hidden).
+    pub fn plan_include_hidden(&self, plan: &Plan) -> bool {
+        plan.include_hidden.or(self.settings.include_hidden).unwrap_or(false)
+    }
+
+    /// Resolves whether a plan evicts local iCloud copies after a
+    /// successful upload: plan override, then the global settings
+    /// default, then `false` (keep local copies).
+    pub fn plan_evict_after_copy(&self, plan: &Plan) -> bool {
+        plan.evict_after_copy.or(self.settings.evict_after_copy).unwrap_or(false)
+    }
+
+    /// Resolves the log directory override, if any:
+    /// `RIPCORD_LOG_DIR` environment variable, then `[settings] log_dir`.
+    pub fn log_dir(&self) -> Option<PathBuf> {
+        if let Ok(v) = std::env::var("RIPCORD_LOG_DIR") {
+            if !v.trim().is_empty() {
+                return Some(PathBuf::from(v));
+            }
+        }
+        self.settings.log_dir.clone()
     }
 }
 
@@ -380,7 +429,6 @@ prefix = "ripcord"
 
 [[sources]]
 id = "docs"
-kind = "folder"
 path = "/Users/you/Documents"
 
 # Encrypted Photos backup on the NAS (names and contents encrypted).
@@ -399,7 +447,9 @@ destination = "s3"
 mode = "incremental"
 encrypt = false
 sources = ["icloud-drive"]
-exclude = [".DS_Store"]
+# Hidden files (.DS_Store etc.) are skipped by default in every source;
+# set include_hidden = true on a plan to keep them.
+exclude = ["__MACOSX/**"]
 "##;
 
 #[cfg(test)]
@@ -414,6 +464,66 @@ mod tests {
         assert!(glob_match(".DS_Store", ".DS_Store"));
         assert!(glob_match("Files/**", "Files/a/b.txt"));
         assert!(!glob_match("Files/**", "Photos/a.jpg"));
+    }
+
+    #[test]
+    fn include_hidden_resolution() {
+        let mut cfg: Config = toml::from_str(SAMPLE_CONFIG).unwrap();
+        // Sample plans do not set include_hidden: default false.
+        assert!(!cfg.plan_include_hidden(&cfg.plans[0].clone()));
+        // Global settings default applies...
+        cfg.settings.include_hidden = Some(true);
+        assert!(cfg.plan_include_hidden(&cfg.plans[0].clone()));
+        // ...and a plan-level Some(false) overrides it.
+        cfg.plans[0].include_hidden = Some(false);
+        assert!(!cfg.plan_include_hidden(&cfg.plans[0].clone()));
+        cfg.plans[0].include_hidden = Some(true);
+        assert!(cfg.plan_include_hidden(&cfg.plans[0].clone()));
+    }
+
+    #[test]
+    fn unknown_config_keys_fail_closed() {
+        // A misspelled `encryptt` must not silently produce a
+        // plaintext backup: unknown keys are load errors.
+        let typo_plan = r#"
+[[destinations]]
+id = "d"
+kind = "folder"
+path = "/tmp/x"
+[[plans]]
+name = "p"
+destination = "d"
+mode = "snapshot"
+encryptt = true
+sources = ["photos"]
+"#;
+        assert!(toml::from_str::<Config>(typo_plan).is_err());
+        // Unknown keys on destinations are rejected too.
+        let typo_dest = r#"
+[[destinations]]
+id = "d"
+kind = "folder"
+path = "/tmp/x"
+bogus_field = 1
+[[plans]]
+name = "p"
+destination = "d"
+sources = ["photos"]
+"#;
+        assert!(toml::from_str::<Config>(typo_dest).is_err());
+        // Unknown top-level keys are rejected.
+        let typo_top = r#"
+bogus_top = true
+[[destinations]]
+id = "d"
+kind = "folder"
+path = "/tmp/x"
+[[plans]]
+name = "p"
+destination = "d"
+sources = ["photos"]
+"#;
+        assert!(toml::from_str::<Config>(typo_top).is_err());
     }
 
     #[test]

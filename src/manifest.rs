@@ -6,11 +6,9 @@
 //! plaintext state file with plan bookkeeping (last run, snapshots,
 //! in-progress run for resume).
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
 
 /// Outcome of a single item in a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,19 +29,6 @@ pub enum Status {
     Deleted,
 }
 
-impl Status {
-    /// Returns the textual representation.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Status::Copied => "copied",
-            Status::Skipped => "skipped",
-            Status::Reused => "reused",
-            Status::Error => "error",
-            Status::Deleted => "deleted",
-        }
-    }
-}
-
 /// One manifest line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
@@ -60,7 +45,7 @@ pub struct Record {
     /// SHA-256 of the plaintext content (hex), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// Source modification time (unix seconds), when known.
+/// Source modification time (unix milliseconds), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime: Option<i64>,
     /// Outcome of this item.
@@ -95,71 +80,6 @@ impl Record {
     }
 }
 
-/// A manifest writer appending JSONL records (line-buffered, durable
-/// enough for crash resume: committed records survive a kill).
-pub struct ManifestWriter {
-    file: std::fs::File,
-    /// In-memory copy of every record written so far.
-    pub records: Vec<Record>,
-}
-
-impl ManifestWriter {
-    /// Opens (creating if needed) a manifest file for appending.
-    pub fn open_append(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut records = Vec::new();
-        if path.exists() {
-            let f = std::fs::File::open(path)?;
-            for line in BufReader::new(f).lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(rec) = serde_json::from_str::<Record>(&line) {
-                    records.push(rec);
-                }
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .with_context(|| format!("cannot open manifest {}", path.display()))?;
-        Ok(ManifestWriter { file, records })
-    }
-
-    /// Appends one record and flushes.
-    pub fn push(&mut self, rec: Record) -> Result<()> {
-        let line = serde_json::to_string(&rec)?;
-        writeln!(self.file, "{line}")?;
-        self.file.flush()?;
-        self.records.push(rec);
-        Ok(())
-    }
-
-    /// Returns the records indexed by `rel` (last one wins).
-    pub fn by_rel(&self) -> HashMap<String, Record> {
-        self.records.iter().map(|r| (r.rel.clone(), r.clone())).collect()
-    }
-}
-
-/// Reads all records from a plaintext JSONL manifest file.
-pub fn read_manifest_file(path: &Path) -> Result<Vec<Record>> {
-    let f = std::fs::File::open(path)
-        .with_context(|| format!("cannot open manifest {}", path.display()))?;
-    let mut out = Vec::new();
-    for line in BufReader::new(f).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        out.push(serde_json::from_str::<Record>(&line).context("corrupt manifest line")?);
-    }
-    Ok(out)
-}
-
 /// Serializes records to JSONL bytes.
 pub fn records_to_bytes(records: &[Record]) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -168,6 +88,46 @@ pub fn records_to_bytes(records: &[Record]) -> Result<Vec<u8>> {
         buf.push(b'\n');
     }
     Ok(buf)
+}
+
+/// Validates one manifest path field: must be non-empty, relative
+/// and free of `..` or empty components. Manifests are read back
+/// from destinations that may have been tampered with, and their
+/// paths are later joined onto local restore/staging directories.
+fn validate_manifest_path(field: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("invalid manifest path ({field}): empty path");
+    }
+    if value.starts_with('/') {
+        bail!("invalid manifest path ({field}): absolute path {value:?}");
+    }
+    for component in value.split('/') {
+        if component.is_empty() || component == ".." {
+            bail!("invalid manifest path ({field}): unsafe component in {value:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Validates every path carried by manifest records (`rel`, `name`
+/// and the optional snapshot-reuse `ref_key`). For encrypted plans
+/// the object `name` must additionally be a single flat component
+/// (the HMAC hex name), never a path.
+pub fn validate_record_paths(records: &[Record], encrypt: bool) -> Result<()> {
+    for rec in records {
+        validate_manifest_path("rel", &rec.rel)?;
+        validate_manifest_path("name", &rec.name)?;
+        if encrypt && rec.name.contains('/') {
+            bail!(
+                "invalid manifest path (name): encrypted object name must be a single component: {:?}",
+                rec.name
+            );
+        }
+        if let Some(ref_key) = &rec.ref_key {
+            validate_manifest_path("ref_key", ref_key)?;
+        }
+    }
+    Ok(())
 }
 
 /// Parses JSONL bytes into records.
@@ -180,6 +140,7 @@ pub fn records_from_bytes(bytes: &[u8]) -> Result<Vec<Record>> {
         }
         out.push(serde_json::from_str::<Record>(line).context("corrupt manifest line")?);
     }
+    validate_record_paths(&out, false)?;
     Ok(out)
 }
 
@@ -229,31 +190,4 @@ impl State {
 pub fn state_from_str(s: &str) -> Result<State> {
     let state: State = serde_json::from_str(s).context("corrupt .ripcord/state.json")?;
     Ok(state)
-}
-
-/// Writes state JSON to a folder-destination path.
-pub fn write_state_file(path: &Path, state: &State) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-/// Path of the local state file inside a folder destination.
-pub fn state_path(dest_root: &Path) -> PathBuf {
-    dest_root.join(".ripcord").join("state.json")
-}
-
-/// Path of the runs directory inside a folder destination.
-pub fn runs_dir(dest_root: &Path) -> PathBuf {
-    dest_root.join(".ripcord").join("runs")
-}
-
-/// Parses a run id into a sort key (run ids are timestamp-prefixed, so
-/// lexicographic order equals chronological order).
-pub fn run_id_sort_key(run_id: &str) -> &str {
-    run_id
 }
