@@ -241,6 +241,7 @@ pub fn cache_dir() -> PathBuf {
 
 /// Whether an exporter-supplied relative path is safe to use as a
 /// manifest `rel`: non-empty, relative, no `..` or empty components.
+#[cfg(any(target_os = "macos", test))]
 fn valid_photo_rel(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') {
         return false;
@@ -252,6 +253,7 @@ fn valid_photo_rel(rel: &str) -> bool {
 /// stays inside the staging directory (canonicalizing both sides,
 /// so symlinks cannot smuggle the path outside). Returns the
 /// original path when contained and existing, otherwise `None`.
+#[cfg(any(target_os = "macos", test))]
 fn safe_staged_path(staging: &Path, file: &Path) -> Option<PathBuf> {
     let staging_canon = staging.canonicalize().ok()?;
     let file_canon = file.canonicalize().ok()?;
