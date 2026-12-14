@@ -17,7 +17,7 @@ ripcord is written from scratch in Rust. It does not read backups made by other 
 
 ## Quick start
 
-Requires Rust 1.85+ (macOS only for the `photos` and `icloud-drive` sources; folder sources and S3 destinations work anywhere).
+Requires Rust 1.85+ on macOS (the only supported platform: iCloud Drive and Photos exist only on macOS/iOS).
 
 ```sh
 cargo install --path .        # installs ~/.cargo/bin/ripcord
@@ -188,7 +188,7 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 ## Limitations (v0.1)
 
 - Hash-skip decisions trust size+mtime first, content hash second.
-- macOS only for `photos` and `icloud-drive` materialization; folder sources and S3 destinations work on any platform.
+- macOS is the only supported platform (iCloud Drive and Photos are macOS/iOS-only); CI runs on macOS.
 - No parallel file uploads: one file at a time (multipart parts of a single file upload in parallel).
 
 ## Development
