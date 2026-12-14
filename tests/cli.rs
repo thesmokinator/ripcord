@@ -314,6 +314,63 @@ fn cli_verify_deep_detects_corruption() {
 }
 
 #[test]
+fn cli_verify_deep_reports_key_and_origin() {
+    std::env::set_var("RIPCORD_CLI_DEEP_PASS", "cli-deep-passphrase");
+    let root = tempdir("deepdiag");
+    let cfg = root.join("config.toml");
+    let src = root.join("src");
+    let dest = root.join("dest");
+    write(&src.join("secret.bin"), "top secret content for deep verify");
+    write(
+        &cfg,
+        &format!(
+            "[[destinations]]\nid = \"d\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\
+             [[plans]]\nname = \"enc\"\ndestination = \"d\"\nmode = \"incremental\"\nencrypt = true\npassphrase_env = \"RIPCORD_CLI_DEEP_PASS\"\nsources = [\"docs\"]\n",
+            dest.display(),
+            src.display()
+        ),
+    );
+    let out = run(&["--config", cfg.to_str().unwrap(), "run", "--plan", "enc"]);
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    // Corrupt the ciphertext object.
+    let object = std::fs::read_dir(dest.join("data"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .next()
+        .expect("one ciphertext object");
+    let mut bytes = std::fs::read(&object).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&object, &bytes).unwrap();
+
+    let out = run(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "verify",
+        "--plan",
+        "enc",
+        "--deep",
+    ]);
+    assert!(!out.status.success(), "deep verify must fail on corrupt ciphertext");
+    let text = stdout(&out);
+    assert!(text.contains("PROBLEM"), "{text}");
+    assert!(text.contains("docs/secret.bin"), "{text}");
+    // Diagnostics: the destination key and the origin run of the
+    // (possibly reused) object must be part of the problem report.
+    assert!(text.contains("key=data/"), "problem lacks key: {text}");
+    assert!(text.contains("origin_run="), "problem lacks origin run: {text}");
+    // A decrypt/download error is retried once before being declared.
+    assert!(text.contains("attempt 1:"), "problem lacks first attempt: {text}");
+    assert!(text.contains("attempt 2:"), "problem lacks second attempt: {text}");
+    let err = stderr(&out);
+    assert!(err.contains("key=data/"), "stderr lacks key diagnostics: {err}");
+    assert!(err.contains("retrying"), "stderr lacks retry notice: {err}");
+}
+
+#[test]
 fn cli_restore_check_detects_corruption() {
     let root = tempdir("restorecheck");
     let cfg = root.join("config.toml");

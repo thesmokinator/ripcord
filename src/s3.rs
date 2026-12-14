@@ -1034,13 +1034,28 @@ impl S3Client {
         use std::io::Write;
         let key = self.key_for(rel_key);
         let resp = self.request("GET", &key, &[], &[], &sha256_hex(b""), None, None)?;
+        let expected = resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let mut reader = resp.into_reader();
         let mut out = std::fs::File::create(dest)
             .with_context(|| format!("cannot create {}", dest.display()))?;
         let mut buf = [0u8; 256 * 1024];
         let mut total: u64 = 0;
         loop {
-            let n = reader.read(&mut buf).context("S3 download failed")?;
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    // A body that ends early surfaces here with a
+                    // generic transport error; if we know the
+                    // advertised length, report it as a truncated
+                    // download with the byte counts instead.
+                    if let Some(exp) = expected.filter(|&exp| total < exp) {
+                        crate::dest::ensure_complete_download(Some(exp), total, &key)?;
+                    }
+                    return Err(e).context("S3 download failed");
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -1051,7 +1066,7 @@ impl S3Client {
                 cb(total);
             }
         }
-        Ok(())
+        crate::dest::ensure_complete_download(expected, total, &key)
     }
 
     /// Deletes an object.
@@ -1341,6 +1356,50 @@ mod tests {
         );
         let msg = format!("{:#}", result.unwrap_err());
         assert!(msg.contains("after 3 attempts"), "{msg}");
+    }
+
+    #[test]
+    fn get_to_file_progress_reports_truncated_download() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        // One-shot HTTP server: advertises Content-Length 100 but
+        // sends only 40 bytes, then closes the connection.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut received = Vec::new();
+            // Read request headers (terminated by a blank line).
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            stream.write_all(&[7u8; 40]).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+        });
+        let mut client = dummy_client();
+        client.endpoint = format!("http://127.0.0.1:{port}");
+        let dir = std::env::temp_dir()
+            .join(format!("ripcord-s3-trunc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("partial.bin");
+        let err = client.get_to_file_progress("some/key.bin", &dest, None).unwrap_err();
+        server.join().unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("truncated download"), "{msg}");
+        assert!(msg.contains("100"), "{msg}");
+        assert!(msg.contains("40"), "{msg}");
     }
 
     fn dummy_client() -> S3Client {

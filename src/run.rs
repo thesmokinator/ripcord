@@ -163,6 +163,20 @@ fn run_root(mode: Mode, run_id: &str) -> String {
     }
 }
 
+/// Origin run of a stored object key, for diagnostics: snapshot
+/// objects live under their run id (`<run-id>/data/...`, or `Deleted/`
+/// for mirrored deletions), so a reused object points back to the
+/// older run that owns it; incremental trees have no run prefix.
+fn object_origin_run(mode: Mode, key: &str, current_root: &str) -> String {
+    if !mode.is_snapshot() {
+        return "incremental".to_string();
+    }
+    match key.split('/').next() {
+        Some(first) if !first.is_empty() && first != current_root => first.to_string(),
+        _ => current_root.to_string(),
+    }
+}
+
 /// Opens the store for a destination.
 pub fn open_store(dest: &Destination) -> Result<Box<dyn Store>> {
     match dest {
@@ -1173,6 +1187,8 @@ fn restore_plan_inner(
                 } else {
                     // Hash the restored plaintext and compare with the
                     // manifest: proves the write path end-to-end.
+                    let origin_run = object_origin_run(plan.mode, &src_key, &root);
+                    let diag = format!("key={src_key}, origin_run={origin_run}");
                     match &rec.sha256 {
                         Some(expected) => {
                             match crate::s3::sha256_file(&out_path) {
@@ -1183,30 +1199,39 @@ fn restore_plan_inner(
                                     let msg = format!(
                                         "hash mismatch: manifest {expected} actual {actual}"
                                     );
-                                    progress.error(&rel_out, false, &msg);
+                                    progress.error(&rel_out, false, &format!("{msg} ({diag})"));
+                                    crate::log::warn(
+                                        "restore_check_problem",
+                                        serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": "hash_mismatch", "expected_sha256": expected, "actual_sha256": actual}),
+                                    );
                                     problems.push(format!(
-                                        "hash mismatch for {}: {msg}",
+                                        "hash mismatch for {} ({diag}): {msg}",
                                         rec.rel
                                     ));
                                 }
                                 Err(e) => {
                                     let msg = format!("{e:#}");
-                                    progress.error(&rel_out, false, &msg);
+                                    progress.error(&rel_out, false, &format!("{msg} ({diag})"));
+                                    crate::log::warn(
+                                        "restore_check_problem",
+                                        serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": "cannot_hash_restored", "error": msg.clone()}),
+                                    );
                                     problems.push(format!(
-                                        "cannot hash restored {}: {msg}",
+                                        "cannot hash restored {} ({diag}): {msg}",
                                         rec.rel
                                     ));
                                 }
                             }
                         }
                         None => {
-                            progress.error(
-                                &rel_out,
-                                false,
-                                "no sha256 recorded in the manifest",
+                            let msg = format!("no sha256 recorded in the manifest ({diag})");
+                            progress.error(&rel_out, false, &msg);
+                            crate::log::warn(
+                                "restore_check_problem",
+                                serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": src_key, "origin_run": origin_run, "kind": "missing_sha256"}),
                             );
                             problems.push(format!(
-                                "missing sha256 in manifest for {}",
+                                "missing sha256 in manifest for {} ({diag})",
                                 rec.rel
                             ));
                         }
@@ -1334,6 +1359,7 @@ fn verify_plan_inner(
         let (problems, checked, processed_bytes) = deep_verify_records(
             store.as_ref(),
             plan,
+            &run_id_owned,
             &root,
             &records,
             passphrase.as_deref(),
@@ -1382,16 +1408,56 @@ fn verify_plan_inner(
     Ok(problems)
 }
 
+/// Downloads (and decrypts, when encrypted) one object and returns
+/// the SHA-256 of its plaintext. Staging files are removed on every
+/// path through the caller's cleanup of the stage directory.
+#[allow(clippy::too_many_arguments)]
+fn deep_hash_one(
+    store: &dyn Store,
+    plan: &Plan,
+    stage: &Path,
+    idx: usize,
+    rec: &Record,
+    key: &str,
+    passphrase: Option<&str>,
+    progress: &mut crate::progress::Progress,
+) -> Result<String> {
+    if plan.encrypt {
+        let tmp = stage.join(&rec.name);
+        progress.download_started(&rec.rel, rec.size);
+        let handle = progress.file_progress_handle();
+        store.download_to_progress(key, &tmp, Some(handle.clone()))?;
+        progress.download_started(&rec.rel, rec.size);
+        let digest =
+            crate::encrypt::decrypt_file_sha256(passphrase.unwrap(), &tmp, Some(handle))?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(digest)
+    } else {
+        let tmp = stage.join(format!("verify-{idx}"));
+        progress.download_started(&rec.rel, rec.size);
+        store.download_to_progress(key, &tmp, Some(progress.file_progress_handle()))?;
+        let digest = crate::s3::sha256_file(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(digest)
+    }
+}
+
 /// Deep-verifies content: downloads every non-error record's object
 /// to a staging file, decrypts it when encrypted (hashing the
 /// plaintext stream in that case, without writing it to disk) and
-/// compares the SHA-256 with the manifest. Per-object failures are
-/// collected as problems and do not abort the check. Returns
+/// compares the SHA-256 with the manifest. Download/decrypt errors
+/// are retried once (a truncated download must not look like
+/// corruption); hash mismatches are deterministic and not retried.
+/// Per-object failures are collected as problems — each with the
+/// destination key, the origin run of a reused object and the
+/// expected/actual values, also written to the operational log —
+/// and do not abort the check. Returns
 /// `(problems, objects_checked, plaintext_bytes_hashed)`.
 #[allow(clippy::too_many_arguments)]
 fn deep_verify_records(
     store: &dyn Store,
     plan: &Plan,
+    run_id: &str,
     root: &str,
     records: &[Record],
     passphrase: Option<&str>,
@@ -1415,38 +1481,34 @@ fn deep_verify_records(
             Some(_) => rec.ref_key.clone().unwrap(),
             None => object_key(root, &rec.name, plan.encrypt),
         };
+        let origin_run = object_origin_run(plan.mode, &key, root);
+        let diag = format!("key={key}, origin_run={origin_run}");
         let Some(expected) = &rec.sha256 else {
-            progress.error(&rec.rel, false, "no sha256 recorded in the manifest");
-            problems.push(format!("missing sha256 in manifest for {} ({key})", rec.rel));
+            let msg = format!("no sha256 recorded in the manifest ({diag})");
+            progress.error(&rec.rel, false, &msg);
+            crate::log::warn(
+                "deep_verify_problem",
+                serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": key, "origin_run": origin_run, "kind": "missing_sha256"}),
+            );
+            problems.push(format!("missing sha256 in manifest for {} ({diag})", rec.rel));
             continue;
         };
-        let outcome = (|| -> Result<String> {
-            if plan.encrypt {
-                let tmp = stage.join(&rec.name);
-                progress.download_started(&rec.rel, rec.size);
-                let handle = progress.file_progress_handle();
-                store.download_to_progress(&key, &tmp, Some(handle.clone()))?;
-                progress.download_started(&rec.rel, rec.size);
-                let digest = crate::encrypt::decrypt_file_sha256(
-                    passphrase.unwrap(),
-                    &tmp,
-                    Some(handle),
-                )?;
-                let _ = std::fs::remove_file(&tmp);
-                Ok(digest)
-            } else {
-                let tmp = stage.join(format!("verify-{idx}"));
-                progress.download_started(&rec.rel, rec.size);
-                store.download_to_progress(
-                    &key,
-                    &tmp,
-                    Some(progress.file_progress_handle()),
-                )?;
-                let digest = crate::s3::sha256_file(&tmp)?;
-                let _ = std::fs::remove_file(&tmp);
-                Ok(digest)
+        // One retry for download/decrypt errors: transient truncation
+        // must be distinguishable from a genuinely corrupt object.
+        let outcome = match deep_hash_one(store, plan, &stage, idx, rec, &key, passphrase, progress) {
+            Ok(digest) => Ok(digest),
+            Err(first) => {
+                let first_msg = format!("{first:#}");
+                progress.info_line(&format!(
+                    "[{}] retrying {} ({}) after error: {}",
+                    plan.name, rec.rel, diag, first_msg
+                ));
+                match deep_hash_one(store, plan, &stage, idx, rec, &key, passphrase, progress) {
+                    Ok(digest) => Ok(digest),
+                    Err(second) => Err((first_msg, format!("{second:#}"))),
+                }
             }
-        })();
+        };
         match outcome {
             Ok(actual) if &actual == expected => {
                 processed_bytes += rec.size;
@@ -1455,14 +1517,25 @@ fn deep_verify_records(
             Ok(actual) => {
                 processed_bytes += rec.size;
                 let msg = format!("hash mismatch: manifest {expected} actual {actual}");
-                progress.error(&rec.rel, false, &msg);
-                problems.push(format!("hash mismatch for {} ({key}): {msg}", rec.rel));
-            }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                progress.error(&rec.rel, false, &msg);
+                progress.error(&rec.rel, false, &format!("{msg} ({diag})"));
+                crate::log::warn(
+                    "deep_verify_problem",
+                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": key, "origin_run": origin_run, "kind": "hash_mismatch", "expected_sha256": expected, "actual_sha256": actual}),
+                );
                 problems.push(format!(
-                    "cannot verify content of {} ({key}): {msg}",
+                    "hash mismatch for {} ({diag}): {msg}",
+                    rec.rel
+                ));
+            }
+            Err((first_msg, second_msg)) => {
+                let msg = format!("attempt 1: {first_msg}; attempt 2: {second_msg}");
+                progress.error(&rec.rel, false, &format!("{msg} ({diag})"));
+                crate::log::warn(
+                    "deep_verify_problem",
+                    serde_json::json!({"plan": plan.name, "run_id": run_id, "rel": rec.rel, "key": key, "origin_run": origin_run, "kind": if second_msg.contains("truncated download") { "truncated_download" } else { "download_or_decrypt_failed" }, "attempts": 2, "first_error": first_msg, "error": second_msg}),
+                );
+                problems.push(format!(
+                    "cannot verify content of {} ({diag}): {msg}",
                     rec.rel
                 ));
             }
@@ -1722,6 +1795,39 @@ fn cleanup_empty_dirs(root: &Path) {
         }
     }
     let _ = std::fs::remove_dir(root);
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn origin_run_identifies_reused_snapshot_objects() {
+        // Object owned by the current snapshot run.
+        assert_eq!(
+            object_origin_run(Mode::Snapshot, "run2/data/abc", "run2"),
+            "run2"
+        );
+        // Reused object pointing into an older snapshot.
+        assert_eq!(
+            object_origin_run(Mode::Snapshot, "run1/data/abc", "run2"),
+            "run1"
+        );
+        // Mirrored deletions live under Deleted/.
+        assert_eq!(
+            object_origin_run(Mode::Snapshot, "Deleted/data/abc", "run2"),
+            "Deleted"
+        );
+        // Incremental/mirrored trees are unversioned.
+        assert_eq!(
+            object_origin_run(Mode::Incremental, "data/abc", ""),
+            "incremental"
+        );
+        assert_eq!(
+            object_origin_run(Mode::Mirrored, "Deleted/docs/a.txt", ""),
+            "incremental"
+        );
+    }
 }
 
 #[cfg(test)]

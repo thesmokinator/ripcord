@@ -14,6 +14,23 @@ use std::path::{Component, Path, PathBuf};
 /// `Arc` so parallel multipart workers can all report through it.
 pub type ProgressHandle = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 
+/// Verifies a completed download against its expected length (when
+/// known): a short read is reported as a truncated download with the
+/// received/expected byte counts, instead of surfacing later as a
+/// misleading decryption or hashing failure.
+pub(crate) fn ensure_complete_download(
+    expected: Option<u64>,
+    actual: u64,
+    what: &str,
+) -> Result<()> {
+    match expected {
+        Some(exp) if exp != actual => {
+            bail!("truncated download for {what}: received {actual} of {exp} bytes")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Default encrypted upload via a temporary staging file, removed on
 /// every path (success or failure) so interrupted runs cannot leak
 /// full-size ciphertext copies.
@@ -343,6 +360,7 @@ impl Store for FolderStore {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let expected = std::fs::metadata(&src).map(|m| m.len()).ok();
         let mut input = File::open(&src)
             .with_context(|| format!("cannot open {} -> {}", src.display(), dest.display()))?;
         let mut out = File::create(dest)
@@ -363,7 +381,11 @@ impl Store for FolderStore {
                 cb(total);
             }
         }
-        Ok(())
+        ensure_complete_download(
+            expected,
+            total,
+            &format!("{} -> {}", src.display(), dest.display()),
+        )
     }
 
     fn delete(&self, rel: &str) -> Result<()> {
@@ -615,6 +637,17 @@ mod tests {
         assert!(safe_join(root, "a/../../evil").is_err());
         assert!(ensure_safe_rel("/absolute/path").is_err());
         assert!(ensure_safe_rel("a/b").is_ok());
+    }
+
+    #[test]
+    fn ensure_complete_download_reports_truncation_with_counts() {
+        assert!(ensure_complete_download(Some(100), 100, "k").is_ok());
+        assert!(ensure_complete_download(None, 0, "k").is_ok());
+        let err = ensure_complete_download(Some(100), 40, "bucket/key.bin").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("truncated download"), "{msg}");
+        assert!(msg.contains("bucket/key.bin"), "{msg}");
+        assert!(msg.contains("received 40 of 100 bytes"), "{msg}");
     }
 
     #[test]
