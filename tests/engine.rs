@@ -158,8 +158,7 @@ fn snapshot_hardlinks_unchanged_files() {
     assert_eq!(std::fs::read_to_string(snap1.join("docs/changing.bin")).unwrap(), "v1");
 
     // Unchanged file shares an inode (hard link) across snapshots.
-    #[cfg(unix)]
-    {
+        {
         use std::os::unix::fs::MetadataExt;
         let i1 = std::fs::metadata(snap1.join("docs/stable.bin")).unwrap().ino();
         let i2 = std::fs::metadata(snap2.join("docs/stable.bin")).unwrap().ino();

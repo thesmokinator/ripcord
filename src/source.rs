@@ -537,8 +537,7 @@ mod tests {
         dir
     }
 
-    #[cfg(unix)]
-    #[test]
+        #[test]
     fn rel_string_checked_rejects_non_utf8_components() {
         use std::os::unix::ffi::OsStrExt as _;
         let root = PathBuf::from("/root");
@@ -548,36 +547,7 @@ mod tests {
         assert_eq!(rel_string_checked(&root, &good).as_deref(), Some("a/b.txt"));
     }
 
-    // APFS refuses non-UTF-8 names entirely, so this integration
-    // case can only run on Linux filesystems that allow them.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn folder_provider_rejects_non_utf8_names_as_errors() {
-        use std::os::unix::ffi::OsStrExt as _;
-        let dir = tempdir("nonutf8");
-        std::fs::write(dir.join("ok.txt"), "ok").unwrap();
-        let bad_name = std::ffi::OsStr::from_bytes(&[0xff, b'.', b't', b'x', b't']);
-        std::fs::write(dir.join(bad_name), "bad").unwrap();
-        let provider = FolderProvider::new("docs".to_string(), dir.clone(), false);
-        let items: Vec<SourceItem> = provider.items().collect();
-        let mut files = 0;
-        let mut errors = 0;
-        for item in &items {
-            match item {
-                SourceItem::File(f) => {
-                    files += 1;
-                    assert_eq!(f.rel, "docs/ok.txt");
-                }
-                SourceItem::Error { message, .. } => {
-                    errors += 1;
-                    assert!(message.contains("not valid UTF-8"), "{message}");
-                }
-            }
-        }
-        assert_eq!(files, 1);
-        assert_eq!(errors, 1);
-    }
-
+    
     #[test]
     fn materialize_fast_path_for_present_file() {
         let dir = tempdir("present");

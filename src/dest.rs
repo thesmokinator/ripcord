@@ -34,8 +34,7 @@ pub(crate) fn ensure_complete_download(
 /// Random u64 for unpredictable temporary names: `/dev/urandom`
 /// where available, with a time/pid/counter mix as fallback.
 pub(crate) fn random_u64() -> u64 {
-    #[cfg(unix)]
-    {
+        {
         use std::io::Read as _;
         if let Ok(mut f) = File::open("/dev/urandom") {
             let mut buf = [0u8; 8];
@@ -62,7 +61,6 @@ pub(crate) fn create_temp_sibling(dir: &Path, prefix: &str) -> Result<(PathBuf, 
         let path = dir.join(format!("{}{}-{:016x}", prefix, std::process::id(), random_u64()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
@@ -114,7 +112,6 @@ fn put_encrypted_staged<T: Store + ?Sized>(
 /// Sets atime+mtime of `path` to `t` (best effort). Unix: `utimensat`
 /// via libc (std's `fs::set_times` is still unstable on stable
 /// toolchains); other platforms: no-op.
-#[cfg(unix)]
 fn set_file_mtime(path: &Path, t: std::time::SystemTime) {
     use std::os::unix::ffi::OsStrExt;
     let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -133,8 +130,6 @@ fn set_file_mtime(path: &Path, t: std::time::SystemTime) {
     }
 }
 
-#[cfg(not(unix))]
-fn set_file_mtime(_path: &Path, _t: std::time::SystemTime) {}
 
 /// A destination object store.
 pub trait Store {
@@ -809,8 +804,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
     }
 
-    #[cfg(unix)]
-    #[test]
+        #[test]
     fn folder_store_refuses_symlink_escapes() {
         let root = tempdir("symlinkescape");
         let store = FolderStore::new(root.clone()).unwrap();

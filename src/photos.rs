@@ -15,11 +15,9 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::source::{SourceItem, SourceProvider};
-#[cfg(target_os = "macos")]
 use crate::source::SourceFile;
 
 /// Swift source of the PhotoKit exporter helper.
@@ -156,7 +154,6 @@ exit(0)
 "##;
 
 /// One line of the exporter's manifest.
-#[cfg(target_os = "macos")]
 #[derive(serde::Deserialize)]
 struct ExportEntry {
     rel: String,
@@ -174,12 +171,7 @@ pub fn ensure_exporter(configured: Option<&Path>) -> Result<PathBuf> {
         }
         anyhow::bail!("configured photos_helper_path {} does not exist", p.display());
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        anyhow::bail!("Photos exporter is macOS-only");
-    }
-    #[cfg(target_os = "macos")]
-    {
+            {
         let cache = cache_dir().join("photo-exporter");
         if cache.exists() {
             // Rebuild when the embedded source changed (hash stamp file).
@@ -223,7 +215,6 @@ pub fn ensure_exporter(configured: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(data))
@@ -241,7 +232,6 @@ pub fn cache_dir() -> PathBuf {
 
 /// Whether an exporter-supplied relative path is safe to use as a
 /// manifest `rel`: non-empty, relative, no `..` or empty components.
-#[cfg(any(target_os = "macos", test))]
 fn valid_photo_rel(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') {
         return false;
@@ -253,7 +243,6 @@ fn valid_photo_rel(rel: &str) -> bool {
 /// stays inside the staging directory (canonicalizing both sides,
 /// so symlinks cannot smuggle the path outside). Returns the
 /// original path when contained and existing, otherwise `None`.
-#[cfg(any(target_os = "macos", test))]
 fn safe_staged_path(staging: &Path, file: &Path) -> Option<PathBuf> {
     let staging_canon = staging.canonicalize().ok()?;
     let file_canon = file.canonicalize().ok()?;
@@ -283,8 +272,7 @@ impl PhotosProvider {
         PhotosProvider { helper_path, quiet, staging: std::sync::Mutex::new(None) }
     }
 
-    #[cfg(target_os = "macos")]
-    fn run_export(&self) -> std::result::Result<PathBuf, String> {
+        fn run_export(&self) -> std::result::Result<PathBuf, String> {
         let exporter = ensure_exporter(self.helper_path.as_deref()).map_err(|e| format!("{e:#}"))?;
         let staging = std::env::temp_dir().join(format!(
             "ripcord-photos-{}-{:016x}",
@@ -331,7 +319,6 @@ impl Drop for PhotosProvider {
 /// unsafe relative paths and staged files outside the staging
 /// directory become per-item errors instead of silently dropping
 /// the affected photo.
-#[cfg(target_os = "macos")]
 fn parse_export_entries(text: &str, staging: &Path) -> Vec<SourceItem> {
     let mut items = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -393,16 +380,7 @@ impl SourceProvider for PhotosProvider {
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = SourceItem> + '_> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            Box::new(std::iter::once(SourceItem::Error {
-                label: "Photos".to_string(),
-                rel: "Photos".to_string(),
-                message: "the Photos source is macOS-only".to_string(),
-            }))
-        }
-        #[cfg(target_os = "macos")]
-        {
+                        {
             match self.run_export() {
                 Ok(staging) => {
                     let manifest_path = staging.join("manifest.jsonl");
@@ -448,7 +426,6 @@ pub fn create_helper_app(out_dir: &Path, configured: Option<&Path>) -> Result<Pa
     let dest_bin = macos.join("RipcordHelper");
     std::fs::copy(&exporter, &dest_bin)
         .with_context(|| format!("cannot copy exporter to {}", dest_bin.display()))?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dest_bin, std::fs::Permissions::from_mode(0o755))?;
@@ -516,8 +493,7 @@ mod tests {
         assert!(!valid_photo_rel(""));
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
+        #[test]
     fn parse_export_entries_reports_bad_lines_as_errors() {
         let dir = std::env::temp_dir().join(format!(
             "ripcord-photo-parse-test-{}",

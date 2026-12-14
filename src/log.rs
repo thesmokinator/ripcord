@@ -52,37 +52,19 @@ fn resolve_dir(explicit: Option<&Path>) -> PathBuf {
     default_log_dir()
 }
 
-/// Platform default log directory (before the `ripcord` subdir is added
-/// by callers via the file name).
+/// Default log directory on macOS.
 fn default_log_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        crate::config::home_dir().join("Library/Logs/ripcord")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Ok(x) = std::env::var("XDG_STATE_HOME") {
-            if !x.is_empty() {
-                return PathBuf::from(x).join("ripcord/logs");
-            }
-        }
-        crate::config::home_dir().join(".local/state/ripcord/logs")
-    }
+    crate::config::home_dir().join("Library/Logs/ripcord")
 }
 
 /// Opens (creating if needed) the log file owner-only on Unix:
 /// logs can contain personal file paths, so they must not be
 /// readable by other local users under a permissive umask.
 fn open_log_file(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
+    opts.create(true).append(true).mode(0o600);
     let file = opts.open(path).ok()?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
@@ -92,19 +74,9 @@ fn open_log_file(path: &Path) -> Option<File> {
 
 fn open_state(path: PathBuf) -> Option<LogState> {
     if let Some(parent) = path.parent() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::create_dir_all(parent).ok()?;
-            let _ = std::fs::set_permissions(
-                parent,
-                std::fs::Permissions::from_mode(0o700),
-            );
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::create_dir_all(parent).ok()?;
-        }
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(parent).ok()?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     let file = open_log_file(&path)?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -267,8 +239,7 @@ mod tests {
         std::env::remove_var("RIPCORD_S3_DEBUG");
         let text3 = std::fs::read_to_string(dir.join("ripcord.log")).unwrap();
         assert!(text3.contains("shown"), "{text3}");
-        #[cfg(unix)]
-        {
+                {
             use std::os::unix::fs::PermissionsExt as _;
             let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(dir_mode & 0o777, 0o700, "log dir must be owner-only");

@@ -6,7 +6,6 @@
 //! interruption, and optional age encryption of names and contents.
 
 use ripcord::{config, run};
-#[cfg(target_os = "macos")]
 use ripcord::photos;
 
 use anyhow::{bail, Context, Result};
@@ -122,8 +121,7 @@ enum Command {
     /// List configured destinations and plans.
     List,
     /// Build the macOS Photos helper app bundle (owns Photos TCC consent).
-    #[cfg(target_os = "macos")]
-    HelperApp {
+        HelperApp {
         /// Output directory for RipcordHelper.app.
         #[arg(long, default_value = ".")]
         out: PathBuf,
@@ -445,8 +443,7 @@ fn real_main() -> Result<std::process::ExitCode> {
             }
             Ok(std::process::ExitCode::SUCCESS)
         }
-        #[cfg(target_os = "macos")]
-        Command::HelperApp { out } => {
+                Command::HelperApp { out } => {
             let configured = if cli.config.is_some() {
                 let (cfg, _) = load_cfg(&cli)?;
                 cfg.settings.photos_helper_path.clone()

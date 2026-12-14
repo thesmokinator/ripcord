@@ -378,7 +378,6 @@ pub fn write_restore_kit(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("RESTORE.md"), RESTORE_MD)?;
     let mut script_path: PathBuf = dir.join("restore.sh");
     std::fs::write(&script_path, RESTORE_SH)?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perm = std::fs::Permissions::from_mode(0o755);

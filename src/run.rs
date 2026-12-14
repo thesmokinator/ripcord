@@ -540,7 +540,6 @@ fn staging_dir() -> Result<PathBuf> {
             crate::dest::random_u64()
         ));
         let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
             builder.mode(0o700);

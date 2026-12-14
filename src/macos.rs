@@ -9,7 +9,6 @@
 use std::path::Path;
 
 /// Requests that iCloud download the item at `path`.
-#[cfg(target_os = "macos")]
 pub fn start_download(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
     use objc2_foundation::{NSFileManager, NSURL};
@@ -24,7 +23,6 @@ pub fn start_download(path: &Path) -> anyhow::Result<()> {
 /// Reports the ubiquitous downloading status, normalized to
 /// `downloaded` / `notDownloaded` (and `current` mapped to `downloaded`),
 /// if Foundation can answer for this URL.
-#[cfg(target_os = "macos")]
 pub fn downloading_status(path: &Path) -> Option<String> {
     use objc2::Message;
     use objc2_foundation::{
@@ -53,15 +51,10 @@ pub fn downloading_status(path: &Path) -> Option<String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn start_download(_path: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("iCloud downloads are macOS-only")
-}
 
 /// Whether `path` is a ubiquitous (iCloud-managed) item at all. Plain
 /// local files report a `notDownloaded` ubiquitous status, so callers
 /// must not treat that alone as "needs download".
-#[cfg(target_os = "macos")]
 pub fn is_ubiquitous(path: &Path) -> bool {
     use objc2_foundation::{NSFileManager, NSURL};
     let Some(url) = NSURL::from_file_path(path) else {
@@ -70,10 +63,6 @@ pub fn is_ubiquitous(path: &Path) -> bool {
     NSFileManager::defaultManager().isUbiquitousItemAtURL(&url)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn is_ubiquitous(_path: &Path) -> bool {
-    false
-}
 
 /// Metadata (logical size, modification time) of an iCloud item that
 /// may not be materialized yet. Sources, in order: Foundation resource
@@ -82,7 +71,6 @@ pub fn is_ubiquitous(_path: &Path) -> bool {
 /// physical size — otherwise they describe the placeholder itself);
 /// finally the `.icloud` placeholder plist itself (legacy format).
 /// Lets the engine skip unchanged files without downloading them.
-#[cfg(target_os = "macos")]
 pub fn ubiquitous_metadata(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     let (real, placeholder) = split_real_placeholder(path);
     let mut size: Option<u64> = None;
@@ -119,7 +107,6 @@ pub fn ubiquitous_metadata(path: &Path) -> Option<(u64, Option<std::time::System
     Some((size, mtime))
 }
 
-#[cfg(target_os = "macos")]
 fn resource_metadata(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     use objc2::Message;
     use objc2_foundation::{
@@ -153,7 +140,6 @@ fn resource_metadata(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)
 
 /// Parses a legacy `.icloud` placeholder plist for its logical size
 /// and modification date.
-#[cfg(target_os = "macos")]
 fn placeholder_plist_metadata(placeholder: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     use objc2_foundation::{
         NSData, NSDictionary, NSDate, NSNumber, NSPropertyListMutabilityOptions,
@@ -192,7 +178,6 @@ fn placeholder_plist_metadata(placeholder: &Path) -> Option<(u64, Option<std::ti
     }
 }
 
-#[cfg(target_os = "macos")]
 fn date_to_system_time(date: &objc2_foundation::NSDate) -> Option<std::time::SystemTime> {
     let secs = date.timeIntervalSince1970();
     if !secs.is_finite() {
@@ -209,7 +194,6 @@ fn date_to_system_time(date: &objc2_foundation::NSDate) -> Option<std::time::Sys
 }
 
 /// Evicts the local copy of a ubiquitous item (data stays in iCloud).
-#[cfg(target_os = "macos")]
 pub fn evict(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
     use objc2_foundation::{NSFileManager, NSURL};
@@ -221,19 +205,10 @@ pub fn evict(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn evict(_path: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("iCloud eviction is macOS-only")
-}
 
-#[cfg(not(target_os = "macos"))]
-pub fn ubiquitous_metadata(_path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
-    None
-}
 
 /// Splits an item path into `(real_path, placeholder_path)`, whichever
 /// form the input takes.
-#[cfg(target_os = "macos")]
 fn split_real_placeholder(path: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let name = path
         .file_name()
@@ -254,7 +229,6 @@ fn split_real_placeholder(path: &Path) -> (std::path::PathBuf, std::path::PathBu
 /// Returns the maximum positive value reported, if any. Callers should
 /// sanity-check the result (e.g. against a placeholder's physical size)
 /// before treating it as the expected download total.
-#[cfg(target_os = "macos")]
 pub fn expected_file_size(path: &Path) -> Option<u64> {
     use objc2::Message;
     use objc2_foundation::{
@@ -283,17 +257,9 @@ pub fn expected_file_size(path: &Path) -> Option<u64> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn expected_file_size(_path: &Path) -> Option<u64> {
-    None
-}
 
-#[cfg(not(target_os = "macos"))]
-pub fn downloading_status(_path: &Path) -> Option<String> {
-    None
-}
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
