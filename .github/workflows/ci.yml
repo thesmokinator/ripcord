@@ -35,6 +35,36 @@ jobs:
       - name: Clippy (warnings denied)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  s3-integration:
+    name: S3 integration (moto)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full fetch: shallow fetch-by-SHA fails on SHA-256 repos
+          # (actions/checkout#1843, still open upstream).
+          fetch-depth: 0
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run gated S3 integration test against moto
+        run: |
+          # Hosted macOS runners have no Docker daemon, so run moto
+          # natively from a temporary virtualenv.
+          python3 -m venv "$RUNNER_TEMP/moto-venv"
+          "$RUNNER_TEMP/moto-venv/bin/pip" install --quiet "moto[server]"
+          "$RUNNER_TEMP/moto-venv/bin/moto_server" -H 127.0.0.1 -p 5050 \
+            >"$RUNNER_TEMP/moto.log" 2>&1 &
+          MOTO_PID=$!
+          trap 'kill "$MOTO_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5050/moto-api/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:5050/moto-api/ >/dev/null
+          RIPCORD_MOTO_TEST=1 cargo test --locked --test s3_integration
+
   audit:
     name: dependency audit
     runs-on: macos-latest

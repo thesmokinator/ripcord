@@ -281,6 +281,41 @@ pub struct FolderStore {
     pub root: PathBuf,
 }
 
+/// Writes a destination file atomically: creates parent directories,
+/// writes to a uniquely-named sibling temp file (O_EXCL, owner-only),
+/// syncs, optionally preserves mtime, then renames into place. The
+/// temp file is removed on every failure path.
+fn write_temp_then_rename<F>(
+    dest: &Path,
+    mtime: Option<std::time::SystemTime>,
+    write_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut File) -> Result<()>,
+{
+    let parent = dest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)?;
+    let (tmp, mut out) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
+    let result = (|| -> Result<()> {
+        write_fn(&mut out)?;
+        out.sync_all()?;
+        drop(out);
+        if let Some(t) = mtime {
+            set_file_mtime(&tmp, t);
+        }
+        std::fs::rename(&tmp, dest)
+            .with_context(|| format!("cannot finalize {}", dest.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 impl FolderStore {
     /// Creates a folder store, creating the root if needed.
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -332,34 +367,13 @@ impl Store for FolderStore {
 
     fn put_file(&self, rel: &str, local: &Path, mtime: Option<std::time::SystemTime>) -> Result<()> {
         let dest = self.path(rel)?;
-        let parent = dest
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&parent)?;
-        // Write to a uniquely-named sibling temp file (O_EXCL,
-        // owner-only), then rename: atomic on the same filesystem
-        // and safe against interruption mid-copy. The temp file is
-        // removed on every failure path.
-        let (tmp, mut out) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
-        let result = (|| -> Result<()> {
+        write_temp_then_rename(&dest, mtime, |out| {
             let mut input = File::open(local)
                 .with_context(|| format!("cannot open {}", local.display()))?;
-            std::io::copy(&mut input, &mut out)
+            std::io::copy(&mut input, out)
                 .with_context(|| format!("cannot copy {} -> {}", local.display(), dest.display()))?;
-            out.sync_all()?;
-            drop(out);
-            if let Some(t) = mtime {
-                set_file_mtime(&tmp, t);
-            }
-            std::fs::rename(&tmp, &dest)
-                .with_context(|| format!("cannot finalize {}", dest.display()))?;
             Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        })
     }
 
     fn put_encrypted_stream(
@@ -373,53 +387,23 @@ impl Store for FolderStore {
         // Stream-encrypt straight into a sibling temp file (no second
         // full-size staging copy), then rename atomically.
         let dest = self.path(rel)?;
-        let parent = dest
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&parent)?;
-        let (tmp, mut out) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
-        let result = (|| -> Result<()> {
+        write_temp_then_rename(&dest, mtime, |out| {
             let mut cb = |v: u64| {
                 if let Some(f) = &on_progress {
                     f(v);
                 }
             };
-            crate::encrypt::encrypt_streaming(passphrase, src, &mut out, Some(&mut cb))?;
-            out.sync_all()?;
-            drop(out);
-            if let Some(t) = mtime {
-                set_file_mtime(&tmp, t);
-            }
-            std::fs::rename(&tmp, &dest)
-                .with_context(|| format!("cannot finalize {}", dest.display()))?;
+            crate::encrypt::encrypt_streaming(passphrase, src, out, Some(&mut cb))?;
             Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        })
     }
 
     fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<()> {
         let dest = self.path(rel)?;
-        let parent = dest
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&parent)?;
-        let (tmp, mut f) = create_temp_sibling(&parent, ".ripcord-tmp-")?;
-        let result = (|| -> Result<()> {
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, &dest)?;
+        write_temp_then_rename(&dest, None, |out| {
+            out.write_all(bytes)?;
             Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        })
     }
 
     fn get_bytes(&self, rel: &str) -> Result<Option<Vec<u8>>> {

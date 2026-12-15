@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-15
+
+### Added
+
+- Gated S3 integration test (`tests/s3_integration.rs`, `RIPCORD_MOTO_TEST=1`) against local moto covering single-part PUT/HEAD/GET, parallel multipart uploads and encrypted streaming upload with restore hash check; runs in a dedicated CI job.
+
+### Changed
+
+- Folder destination writes share one atomic temp-file/rename helper.
+- S3 SigV4 request signing is shared between object and bucket-listing requests.
+- Destination store and state opening is centralized for restore, verify, snapshots, prune and status.
+
 ## [0.1.0] - 2026-12-14
 
 First public release.
@@ -33,4 +45,5 @@ First public release.
 - Path traversal and containment checks hardened for restore and snapshot handling.
 - Multipart worker errors are propagated instead of being swallowed; plain multipart uploads resume from local progress.
 
+[0.1.1]: https://github.com/thesmokinator/ripcord/releases/tag/v0.1.1
 [0.1.0]: https://github.com/thesmokinator/ripcord/releases/tag/v0.1.0
