@@ -263,10 +263,8 @@ fn real_main() -> Result<std::process::ExitCode> {
             let (cfg, _) = load_cfg(&cli)?;
             let mut rows = Vec::new();
             for p in &cfg.plans {
-                let dest = cfg.destination(&p.destination).context("unknown destination")?;
-                let store = run::open_store(dest)?;
-                let state = run::load_state(store.as_ref())?;
-                let ps = state.plans.get(&p.name);
+                let (_store, _state, ps) = run::open_plan_state(&cfg, p)?;
+                let ps = ps.as_ref();
                 let row = serde_json::json!({
                     "plan": p.name,
                     "destination": p.destination,

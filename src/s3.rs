@@ -873,21 +873,21 @@ impl S3Client {
         })
     }
 
+    /// Signs an S3 request with SigV4: builds the signed header list
+    /// (host, payload hash, date, optional session token, extra
+    /// headers) and the `Authorization` value derived from it.
     #[allow(clippy::too_many_arguments)]
-    fn request_once(
+    fn sign(
         &self,
         method: &str,
-        key: &str,
+        canonical_uri: &str,
         query: &[(String, String)],
         extra_headers: &[(String, String)],
         payload_hash: &str,
-        body_file: Option<&Path>,
-        body_bytes: Option<&[u8]>,
-    ) -> std::result::Result<ureq::Response, Fail> {
-        let now = chrono::Utc::now();
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (Vec<(String, String)>, String) {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
-        let canonical_uri = format!("/{}/{}", uri_encode_segment(&self.bucket), uri_encode_key(key));
         let mut headers: Vec<(String, String)> = vec![
             ("host".to_string(), self.host()),
             ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
@@ -901,7 +901,7 @@ impl S3Client {
         }
         let auth = authorization_header(
             method,
-            &canonical_uri,
+            canonical_uri,
             query,
             &headers,
             payload_hash,
@@ -910,6 +910,29 @@ impl S3Client {
             &self.region,
             &amz_date,
             &date_stamp,
+        );
+        (headers, auth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_once(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        payload_hash: &str,
+        body_file: Option<&Path>,
+        body_bytes: Option<&[u8]>,
+    ) -> std::result::Result<ureq::Response, Fail> {
+        let canonical_uri = format!("/{}/{}", uri_encode_segment(&self.bucket), uri_encode_key(key));
+        let (headers, auth) = self.sign(
+            method,
+            &canonical_uri,
+            query,
+            extra_headers,
+            payload_hash,
+            chrono::Utc::now(),
         );
         let mut url = self.url_for(key);
         if !query.is_empty() {
@@ -1253,22 +1276,15 @@ impl S3Client {
         run_with_retry(|| {
             attempt += 1;
             let started = std::time::Instant::now();
-            let now = chrono::Utc::now();
-            let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-            let date_stamp = now.format("%Y%m%d").to_string();
             let payload_hash = sha256_hex(b"");
             let canonical_uri = format!("/{}/", uri_encode_segment(&self.bucket));
-            let mut headers = vec![
-                ("host".to_string(), self.host()),
-                ("x-amz-content-sha256".to_string(), payload_hash.clone()),
-                ("x-amz-date".to_string(), amz_date.clone()),
-            ];
-            if let Some(token) = &self.session_token {
-                headers.push(("x-amz-security-token".to_string(), token.clone()));
-            }
-            let auth = authorization_header(
-                "GET", &canonical_uri, query, &headers, &payload_hash,
-                &self.access_key, &self.secret_key, &self.region, &amz_date, &date_stamp,
+            let (headers, auth) = self.sign(
+                "GET",
+                &canonical_uri,
+                query,
+                &[],
+                &payload_hash,
+                chrono::Utc::now(),
             );
             let qs = query
                 .iter()
@@ -1276,13 +1292,13 @@ impl S3Client {
                 .collect::<Vec<_>>()
                 .join("&");
             let url = format!("{}/{}/?{}", self.endpoint.trim_end_matches('/'), uri_encode_segment(&self.bucket), qs);
-            let mut req = self.agent.get(&url)
-                .set("x-amz-content-sha256", &payload_hash)
-                .set("x-amz-date", &amz_date)
-                .set("Authorization", &auth);
-            if let Some(token) = &self.session_token {
-                req = req.set("x-amz-security-token", token);
+            let mut req = self.agent.get(&url);
+            for (k, v) in &headers {
+                if k != "host" {
+                    req = req.set(k, v);
+                }
             }
+            req = req.set("Authorization", &auth);
             let result = req.call().map_err(|e| classify(e, "list buckets"));
             let ms = started.elapsed().as_millis() as u64;
             match &result {

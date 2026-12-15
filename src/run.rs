@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::config::{glob_match, Config, Destination, Mode, Plan};
 use crate::dest::{FolderStore, PlanLock, S3Store, Store};
 use crate::manifest::{
-    records_from_bytes, records_to_bytes, state_from_str, Record, State, Status,
+    records_from_bytes, records_to_bytes, state_from_str, PlanState, Record, State, Status,
 };
 use crate::source::{FolderProvider, ICloudDriveProvider, SourceFile, SourceItem, SourceProvider};
 
@@ -293,6 +293,23 @@ pub fn load_state(store: &dyn Store) -> Result<State> {
 pub fn save_state(store: &dyn Store, state: &State) -> Result<()> {
     let json = serde_json::to_string_pretty(state)?;
     store.put_bytes(STATE_KEY, json.as_bytes())
+}
+
+/// Opens the destination store for a plan and loads the destination
+/// state together with the plan's own state, or `None` when the plan
+/// has never run at this destination. Callers keep their own
+/// missing-plan semantics on top of the returned `Option`.
+pub fn open_plan_state(
+    cfg: &Config,
+    plan: &Plan,
+) -> Result<(Box<dyn Store>, State, Option<PlanState>)> {
+    let dest = cfg
+        .destination(&plan.destination)
+        .context("unknown destination")?;
+    let store = open_store(dest)?;
+    let state = load_state(store.as_ref())?;
+    let plan_state = state.plans.get(&plan.name).cloned();
+    Ok((store, state, plan_state))
 }
 
 /// Loads and (if encrypted) decrypts a run manifest.
@@ -1282,9 +1299,8 @@ fn restore_plan_inner(
         run_id.unwrap_or("latest"),
         dest.id()
     ));
-    let store = open_store(dest)?;
-    let state = load_state(store.as_ref())?;
-    let ps = state.plans.get(&plan.name).context("plan has never run at this destination")?;
+    let (store, _state, ps) = open_plan_state(cfg, plan)?;
+    let ps = ps.context("plan has never run at this destination")?;
     let run_id = run_id.map(|s| s.to_string()).or_else(|| ps.last_run.clone())
         .context("no run to restore")?;
     let pass = if plan.encrypt {
@@ -1542,9 +1558,8 @@ fn verify_plan_inner(
         run_id.unwrap_or("latest"),
         dest.id()
     ));
-    let store = open_store(dest)?;
-    let state = load_state(store.as_ref())?;
-    let ps = state.plans.get(&plan.name).context("plan has never run at this destination")?;
+    let (store, _state, ps) = open_plan_state(cfg, plan)?;
+    let ps = ps.context("plan has never run at this destination")?;
     let run_id_owned = run_id.map(|s| s.to_string()).or_else(|| ps.last_run.clone())
         .context("no run to verify")?;
     let passphrase = plan.passphrase()?;
@@ -1788,10 +1803,8 @@ pub struct RunInfo {
 /// its destination, oldest first. Manifest-derived counts are included
 /// when readable (encrypted manifests need the plan passphrase env var).
 pub fn list_runs(cfg: &Config, plan: &Plan) -> Result<Vec<RunInfo>> {
-    let dest = cfg.destination(&plan.destination).context("unknown destination")?;
-    let store = open_store(dest)?;
-    let state = load_state(store.as_ref())?;
-    let Some(ps) = state.plans.get(&plan.name) else {
+    let (store, _state, ps) = open_plan_state(cfg, plan)?;
+    let Some(ps) = ps else {
         return Ok(Vec::new());
     };
     let mut ids = ps.snapshots.clone();
@@ -1918,9 +1931,8 @@ pub fn prune_plan(
     } else {
         Some(acquire_write_locks(dest, &plan.name)?)
     };
-    let store = open_store(dest)?;
-    let mut state = load_state(store.as_ref())?;
-    let ps = state.plans.get(&plan.name).cloned().unwrap_or_default();
+    let (store, mut state, ps) = open_plan_state(cfg, plan)?;
+    let ps = ps.unwrap_or_default();
     if ps.in_progress_run.is_some() {
         anyhow::bail!(
             "plan '{}' has an interrupted run ({}); resume or finish it before pruning",
