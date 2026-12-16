@@ -41,7 +41,8 @@ fn cli_version_shows_build_stamp() {
     let out = run(&["--version"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stdout(&out);
-    assert!(text.contains("ripcord 0.1.1 ("), "{text}");
+    let expected = format!("ripcord {} (", env!("CARGO_PKG_VERSION"));
+    assert!(text.contains(&expected), "{text}");
 }
 
 #[test]
