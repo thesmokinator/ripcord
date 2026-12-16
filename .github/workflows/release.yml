@@ -174,7 +174,7 @@ jobs:
           git commit -m "ripcord ${VERSION}"
           git push --force origin "HEAD:${branch}"
           GH_TOKEN="$TAP_TOKEN" gh pr list --repo thesmokinator/homebrew-ripcord \
-            --head "$branch" --json number --jq '.[0].number' > pr.txt
+            --head "$branch" --json number --jq '.[0].number // empty' > pr.txt
           if [ ! -s pr.txt ]; then
             GH_TOKEN="$TAP_TOKEN" gh pr create --repo thesmokinator/homebrew-ripcord \
               --base main --head "$branch" \
