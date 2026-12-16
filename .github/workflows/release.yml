@@ -92,6 +92,7 @@ jobs:
             artifacts/ripcord-arm64/ripcord \
             artifacts/ripcord-x86_64/ripcord \
             -output pkg/ripcord
+          chmod +x pkg/ripcord
           codesign --force --sign - pkg/ripcord
           codesign --verify --verbose=2 pkg/ripcord
           archs="$(lipo -archs pkg/ripcord)"
