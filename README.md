@@ -2,32 +2,88 @@
 
 [![CI](https://github.com/thesmokinator/ripcord/actions/workflows/ci.yml/badge.svg)](https://github.com/thesmokinator/ripcord/actions/workflows/ci.yml) [![Version](https://img.shields.io/github/v/release/thesmokinator/ripcord?label=version)](https://github.com/thesmokinator/ripcord/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Backup CLI for **iCloud Photos** and **iCloud Drive** to storage you control: local folders, attached drives, NAS / SMB / NFS mounts, and S3 or S3-compatible buckets (Backblaze B2, Wasabi, R2, MinIO, …).
+Backup CLI for **iCloud Photos** and **iCloud Drive** to storage you control: local folders, attached drives, NAS / SMB / NFS mounts, and S3 or S3-compatible buckets (Backblaze B2, Wasabi, R2, MinIO, …) — with dated snapshots, optional age encryption, and restores that are verified byte for byte.
 
-ripcord is written from scratch in Rust. It does not read backups made by other tools; every destination holds a ripcord layout (see *Layout & encryption*).
+![Terminal demo: snapshot backup, edit and delete a source file, a second snapshot, verify --deep, restore --check and diff against the source](docs/demo.gif)
 
-## Highlights
+## Scope and status
 
-- **Multiple independent plans**: each plan has its own sources, destination, mode, and encryption setting — e.g. encrypted Photos on a NAS, plain iCloud Drive files on S3.
-- **Three modes**: `snapshot`, `incremental`, `mirrored` (see *Modes*).
-- **Readable plain backups**: unencrypted plans are a normal file tree you can restore with Finder or `cp`, plus a JSON manifest per run.
-- **Optional age encryption**: contents *and* names encrypted (HMAC object names, encrypted manifest), with a standalone `restore.sh` in every encrypted backup.
-- **Resumable**: interrupted runs keep an in-progress manifest; continue with `--resume`.
-- **Tool-driven iCloud downloads**: placeholders are materialized by ripcord itself, with live progress and fail-fast errors instead of silent waits; unchanged files are skipped from placeholder metadata without downloading, and `evict_after_copy` can reclaim local disk after upload.
+ripcord is early-stage software (v0.1.x). Know the boundaries before relying on it:
 
-## Quick start
+- **macOS only** (macOS 13 Ventura or later): iCloud Photos and iCloud Drive exist only on Apple platforms.
+- **What it backs up:** originals from the Photos library and files in your iCloud Drive folder (including Desktop/Documents when redirected there). It does **not** back up Messages, Notes, Mail, app data, iCloud account/device settings, or whole-device iPhone/iPad backups.
+- **No built-in daemon or scheduler:** run `ripcord run --all` from `launchd` or cron (see *Scheduling*).
+- **Encryption has no recovery:** encrypted plans use age with your passphrase. If you lose the passphrase, the backup cannot be restored; keep a copy somewhere safe and test a restore. Each encrypted backup also ships a standalone `restore.sh` kit that needs only `age` and `python3`.
+- **v0.1 limitations** are listed under *Limitations*; ripcord is written from scratch in Rust and is not a replacement for Time Machine or a complete device backup strategy.
 
-Requires Rust 1.85+ on macOS (the only supported platform: iCloud Drive and Photos exist only on macOS/iOS).
+## Install
+
+With Homebrew (recommended; no Rust toolchain, no Xcode Command Line Tools):
 
 ```sh
-cargo install --path .        # installs ~/.cargo/bin/ripcord
-ripcord init                  # sample config at ~/.config/ripcord/config.toml
-export RIPCORD_S3_ACCESS_KEY=...   # only if your config references it
-ripcord run --plan <name> --dry-run
-ripcord run --plan <name>
+brew install thesmokinator/ripcord/ripcord
 ```
 
-The Photos source additionally needs Xcode Command Line Tools (`swiftc`) at runtime to build its small PhotoKit exporter (cached under `~/.cache/ripcord/`).
+Or grab the universal macOS tarball (Apple Silicon + Intel, macOS 13+) and its `SHA256SUMS` from [Releases](https://github.com/thesmokinator/ripcord/releases), verify the checksum, extract it and put `ripcord` on your `PATH`. Prefer `curl` or Homebrew over a browser download: browser-downloaded copies get the macOS quarantine flag, and Gatekeeper will ask you to allow the binary in System Settings > Privacy & Security > "Open Anyway".
+
+From source (for contributors and development builds):
+
+```sh
+git clone https://github.com/thesmokinator/ripcord.git
+cd ripcord
+cargo install --path .
+```
+
+Requires Rust 1.85+. Source builds do not embed the prebuilt Photos helper: the first Photos run compiles the exporter with `/usr/bin/swiftc`, so they need Xcode Command Line Tools. Homebrew and release binaries embed the prebuilt helper and need neither Rust nor the Command Line Tools.
+
+## Try it in 5 minutes
+
+A local folder-to-folder snapshot backup and verified restore — no Photos library, no S3 credentials, no network:
+
+```sh
+DEMO="$HOME/ripcord-demo"
+rm -rf "$DEMO"
+mkdir -p "$DEMO/source" "$DEMO/backup"
+printf 'hello from ripcord\n' > "$DEMO/source/hello.txt"
+
+cat > "$DEMO/config.toml" <<EOF
+[[destinations]]
+id = "backup"
+kind = "folder"
+path = "$DEMO/backup"
+
+[[sources]]
+id = "files"
+kind = "folder"
+path = "$DEMO/source"
+
+[[plans]]
+name = "demo"
+destination = "backup"
+mode = "snapshot"
+encrypt = false
+sources = ["files"]
+EOF
+
+ripcord --config "$DEMO/config.toml" run --plan demo
+ripcord --config "$DEMO/config.toml" verify --plan demo --deep
+ripcord --config "$DEMO/config.toml" restore --plan demo --out "$DEMO/restored" --check
+diff -r "$DEMO/source" "$DEMO/restored/files" && echo "restore matches the source"
+```
+
+`verify --deep` downloads and hashes every object against the manifest; `restore --check` hashes every restored file against the same manifest. Restores keep each source under its id (`files/…` here), so multiple sources can share one restore tree.
+
+## Restore
+
+Backing up is only half the job. To restore a plan (latest snapshot by default, or a specific run with `--run <id>`):
+
+```sh
+ripcord verify --plan <name> --deep                    # prove the backup is intact
+ripcord restore --plan <name> --out <dir> --check      # restore and verify SHA-256 per file
+ripcord restore --plan <name> --run <id> --out <dir>   # restore an earlier snapshot
+```
+
+Unencrypted backups are plain file trees: copying them back with Finder or `cp` works too. Encrypted backups can be restored by `ripcord` itself, or offline with the standalone `restore.sh` kit written next to each encrypted backup. The full command list is under *Commands* below.
 
 ## Configuration
 
@@ -158,7 +214,7 @@ Any failure becomes an `error` manifest record, is shown immediately, and is sum
 
 ## Photos and TCC (macOS)
 
-PhotoKit export is done by a small embedded Swift helper, compiled on first use and cached under `~/.cache/ripcord/`. On the first Photos run, macOS asks for Photos permission for the terminal (or other process) running ripcord: grant it in System Settings > Privacy & Security > Photos. The permission is attributed to that terminal, so Photos runs should be launched from a terminal that has it (and re-granted if you switch terminals). The exporter only reads asset resources; it never writes to the Photos library.
+PhotoKit export is done by a small Swift helper (source: `helpers/photos-exporter.swift`). Homebrew and release binaries embed a prebuilt universal copy built in CI, which is written to `~/.cache/ripcord/photo-exporter` on first use and needs no developer tools. Development builds without the embedded helper compile the source with `/usr/bin/swiftc` on first use and therefore need Xcode Command Line Tools. On the first Photos run, macOS asks for Photos permission for the terminal (or other process) running ripcord: grant it in System Settings > Privacy & Security > Photos. The permission is attributed to that terminal, so Photos runs should be launched from a terminal that has it (and re-granted if you switch terminals); this consent prompt is required on every install path. The exporter only reads asset resources; it never writes to the Photos library.
 
 **Staging note:** the exporter streams originals to a temporary directory under `$TMPDIR` alongside its manifest, and ripcord consumes each asset (upload, then delete the staged file) as soon as it appears; while several assets are queued unconsumed the exporter is paused, so temporary disk use stays bounded by the queued assets rather than the whole library. Export progress (`[n/total]` lines) is forwarded to stderr live. If a run is interrupted, staged files that were not yet uploaded remain in `$TMPDIR` until the next run’s stale-staging cleanup or a manual cleanup.
 
@@ -179,8 +235,11 @@ ripcord has no built-in daemon: invoke it from `launchd` or cron with the creden
 ## Limitations (v0.1)
 
 - Hash-skip decisions trust size+mtime first, content hash second.
-- macOS is the only supported platform (iCloud Drive and Photos are macOS/iOS-only); CI runs on macOS.
+- macOS 13+ is the only supported platform (iCloud Drive and Photos are macOS/iOS-only); CI runs on macOS.
 - No parallel file uploads: one file at a time (multipart parts of a single file upload in parallel).
+- Only Photos originals and the iCloud Drive folder are covered; Messages, Notes, Mail, app data and iCloud device settings are out of scope.
+- No built-in daemon/scheduler: use `launchd` or cron.
+- Losing the passphrase of an encrypted plan makes that backup unrecoverable; keep the passphrase safe.
 
 ## Development
 

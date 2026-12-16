@@ -30,6 +30,13 @@ jobs:
           components: clippy
       - name: Install age (restore-kit test)
         run: brew install age
+      - name: Build Photos exporter (embedded in test builds)
+        run: |
+          swiftc -O -target "$(uname -m)-apple-macos13.0" \
+            -o "$RUNNER_TEMP/photos-exporter" helpers/photos-exporter.swift \
+            -framework Photos -framework UniformTypeIdentifiers
+          codesign --force --sign - "$RUNNER_TEMP/photos-exporter"
+          echo "RIPCORD_PHOTOS_EXPORTER_PREBUILT=$RUNNER_TEMP/photos-exporter" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
       - name: Clippy (warnings denied)
