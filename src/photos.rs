@@ -2,8 +2,11 @@
 //!
 //! PhotoKit has no usable Rust binding surface for asset-resource
 //! downloads, so ripcord ships a small embedded Swift exporter built on
-//! `PHAssetResourceManager`. The helper is compiled once with `swiftc`
-//! and cached under `~/.cache/ripcord/`. On the first Photos run macOS
+//! `PHAssetResourceManager`. Release builds embed a prebuilt universal
+//! helper (`helpers/photos-exporter.swift` compiled in CI) and
+//! materialize it under `~/.cache/ripcord/`; development builds fall
+//! back to compiling the embedded source once with `swiftc` and caching
+//! it in the same place. On the first Photos run macOS
 //! asks for Photos permission for the terminal (or other process)
 //! running ripcord; that process owns the TCC consent.
 //!
@@ -22,137 +25,22 @@ use crate::source::{SourceItem, SourceProvider};
 use crate::source::SourceFile;
 
 /// Swift source of the PhotoKit exporter helper.
-pub const PHOTOS_EXPORTER_SWIFT: &str = r##"import Foundation
-import Photos
-import UniformTypeIdentifiers
+/// Swift source of the PhotoKit exporter helper. It is embedded so
+/// development builds can still compile it with `swiftc`, and it is the
+/// source compiled into the prebuilt helper shipped in release builds.
+pub const PHOTOS_EXPORTER_SWIFT: &str =
+    include_str!("../helpers/photos-exporter.swift");
 
-func eprint(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
-
-var outDir = ""
-var args = CommandLine.arguments
-args.removeFirst()
-var i = 0
-while i < args.count {
-    if args[i] == "--out" && i + 1 < args.count { outDir = args[i + 1]; i += 2 }
-    else { i += 1 }
-}
-guard !outDir.isEmpty else { eprint("usage: photo-exporter --out <dir>"); exit(1) }
-try! FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
-
-let authSem = DispatchSemaphore(value: 0)
-var authStatus: PHAuthorizationStatus = .notDetermined
-// PhotoKit has no read-only access level (only .readWrite, which
-// also covers the .limited status handled below); this exporter
-// only ever reads asset resources and never writes to the library.
-PHPhotoLibrary.requestAuthorization(for: .readWrite) { st in
-    authStatus = st
-    authSem.signal()
-}
-authSem.wait()
-guard authStatus == .authorized || authStatus == .limited else {
-    eprint("Photos access not authorized (status \(authStatus.rawValue)). Grant access in System Settings > Privacy & Security > Photos.")
-    exit(2)
-}
-
-let options = PHFetchOptions()
-options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-options.includeHiddenAssets = false
-let result = PHAsset.fetchAssets(with: options)
-eprint("assets: \(result.count)")
-
-let filesDir = (outDir as NSString).appendingPathComponent("files")
-try! FileManager.default.createDirectory(atPath: filesDir, withIntermediateDirectories: true)
-let manifestPath = (outDir as NSString).appendingPathComponent("manifest.jsonl")
-FileManager.default.createFile(atPath: manifestPath, contents: nil)
-let manifest = try! FileHandle(forWritingTo: URL(fileURLWithPath: manifestPath))
-
-let calendar = Calendar(identifier: .gregorian)
-var usedNames = [String: Int]()
-var counter = 0
-
-func jsonEscape(_ s: String) -> String {
-    var r = ""
-    for scalar in s.unicodeScalars {
-        if scalar == "\"" {
-            r += "\\\""
-        } else if scalar == "\\" {
-            r += "\\\\"
-        } else if scalar == "\n" {
-            r += "\\n"
-        } else if scalar == "\r" {
-            r += "\\r"
-        } else if scalar == "\t" {
-            r += "\\t"
-        } else if scalar.value < 0x20 {
-            r += String(format: "\\u%04x", scalar.value)
-        } else {
-            r.unicodeScalars.append(scalar)
-        }
-    }
-    return r
-}
-
-result.enumerateObjects { asset, _, _ in
-    counter += 1
-    let resources = PHAssetResource.assetResources(for: asset)
-    let priority: [PHAssetResourceType] = [.fullSizePhoto, .photo, .alternatePhoto, .fullSizeVideo, .video, .audio]
-    var resource: PHAssetResource? = nil
-    for p in priority {
-        if let r = resources.first(where: { $0.type == p }) { resource = r; break }
-    }
-    if resource == nil { resource = resources.first }
-    guard let res = resource else {
-        eprint("SKIP asset \(asset.localIdentifier): no resources")
-        return
-    }
-    var filename = res.originalFilename
-    if filename.isEmpty {
-        let ext = asset.mediaType == .video ? "mov" : "jpg"
-        filename = "asset-\(asset.localIdentifier).\(ext)"
-    }
-    let year: Int
-    if let d = asset.creationDate { year = calendar.component(.year, from: d) } else { year = 0 }
-    let yearFolder = year > 0 ? String(year) : "UnknownYear"
-    var rel = "Photos/\(yearFolder)/\(filename)"
-    if let n = usedNames[rel] {
-        usedNames[rel] = n + 1
-        let ext = (filename as NSString).pathExtension
-        let stem = (filename as NSString).deletingPathExtension
-        filename = ext.isEmpty ? "\(stem) (\(n + 1))" : "\(stem) (\(n + 1)).\(ext)"
-        rel = "Photos/\(yearFolder)/\(filename)"
-    } else {
-        usedNames[rel] = 0
-    }
-    let stagedName = String(format: "%06d-%@", counter, filename)
-    let stagedPath = (filesDir as NSString).appendingPathComponent(stagedName)
-    FileManager.default.createFile(atPath: stagedPath, contents: nil)
-    let handle = try! FileHandle(forWritingTo: URL(fileURLWithPath: stagedPath))
-    let sem = DispatchSemaphore(value: 0)
-    var requestError: Error? = nil
-    let reqOptions = PHAssetResourceRequestOptions()
-    reqOptions.isNetworkAccessAllowed = true
-    _ = PHAssetResourceManager.default().requestData(for: res, options: reqOptions, dataReceivedHandler: { data in
-        handle.write(data)
-    }, completionHandler: { err in
-        requestError = err
-        sem.signal()
-    })
-    sem.wait()
-    try! handle.close()
-    if let err = requestError {
-        eprint("ERROR \(rel): \(err.localizedDescription)")
-        try? FileManager.default.removeItem(atPath: stagedPath)
-        return
-    }
-    let size = (try? FileManager.default.attributesOfItem(atPath: stagedPath))?[.size] as? NSNumber ?? 0
-    let mtime = asset.modificationDate?.timeIntervalSince1970 ?? asset.creationDate?.timeIntervalSince1970 ?? 0
-    let line = "{\"rel\":\"\(jsonEscape(rel))\",\"file\":\"\(jsonEscape(stagedPath))\",\"size\":\(size),\"mtime\":\(Int64(mtime))}\n"
-    manifest.write(Data(line.utf8))
-    eprint("[\(counter)/\(result.count)] \(rel)")
-}
-try! manifest.close()
-exit(0)
-"##;
+/// Prebuilt universal Photos exporter embedded by the release build
+/// (`RIPCORD_PHOTOS_EXPORTER_PREBUILT` is set by the release workflow and
+/// copied into `OUT_DIR` by `build.rs`). Development builds leave this
+/// empty and fall back to compiling [`PHOTOS_EXPORTER_SWIFT`] with
+/// `swiftc` on first use.
+#[cfg(has_embedded_exporter)]
+const EMBEDDED_EXPORTER: Option<&[u8]> =
+    Some(include_bytes!(env!("RIPCORD_EMBEDDED_EXPORTER")));
+#[cfg(not(has_embedded_exporter))]
+const EMBEDDED_EXPORTER: Option<&[u8]> = None;
 
 /// One line of the exporter's manifest.
 #[derive(serde::Deserialize)]
@@ -164,50 +52,92 @@ struct ExportEntry {
     mtime: i64,
 }
 
-/// Compiles (or reuses) the Swift Photos exporter and returns its path.
+/// Returns a usable Photos exporter path, materializing the prebuilt
+/// helper embedded in release builds or compiling the Swift source in
+/// development builds.
 pub fn ensure_exporter() -> Result<PathBuf> {
-            {
-        let cache = cache_dir().join("photo-exporter");
-        if cache.exists() {
-            // Rebuild when the embedded source changed (hash stamp file).
-            let stamp = sha256_hex(PHOTOS_EXPORTER_SWIFT.as_bytes());
-            let stamp_path = cache.with_extension("stamp");
-            if let Ok(existing) = std::fs::read_to_string(&stamp_path) {
-                if existing.trim() == stamp {
-                    return Ok(cache);
-                }
+    ensure_exporter_with(&cache_dir(), EMBEDDED_EXPORTER)
+}
+
+/// Returns a usable exporter inside `cache_root`, preferring `embedded`
+/// when present and falling back to compiling with `swiftc` otherwise.
+fn ensure_exporter_with(cache_root: &Path, embedded: Option<&[u8]>) -> Result<PathBuf> {
+    match embedded {
+        Some(bytes) => materialize_embedded_exporter(cache_root, bytes),
+        None => compile_exporter_with_swiftc(cache_root),
+    }
+}
+
+/// Writes the prebuilt helper into the cache with executable permissions,
+/// reusing the cached copy only when its content hash matches. No
+/// compiler or developer tools are needed on this path.
+fn materialize_embedded_exporter(cache_root: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let cache = cache_root.join("photo-exporter");
+    let stamp = sha256_hex(bytes);
+    let stamp_path = cache.with_extension("stamp");
+    if cache.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&stamp_path) {
+            if existing.trim() == stamp {
+                return Ok(cache);
             }
         }
-        if let Some(parent) = cache.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let src = cache.with_extension("swift");
-        std::fs::write(&src, PHOTOS_EXPORTER_SWIFT)?;
-        let output = std::process::Command::new("/usr/bin/swiftc")
-            .arg("-O")
-            .arg("-o")
-            .arg(&cache)
-            .arg("-framework")
-            .arg("Photos")
-            .arg("-framework")
-            .arg("UniformTypeIdentifiers")
-            .arg(&src)
-            .output()
-            .context("cannot run /usr/bin/swiftc to build the Photos exporter")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "swiftc failed to build the Photos exporter (exit {}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .take(20)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-        }
-        std::fs::write(cache.with_extension("stamp"), sha256_hex(PHOTOS_EXPORTER_SWIFT.as_bytes()))?;
-        Ok(cache)
     }
+    std::fs::create_dir_all(cache_root)?;
+    let tmp = cache.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &cache)?;
+    std::fs::write(&stamp_path, stamp)?;
+    Ok(cache)
+}
+
+/// Development fallback: compiles (or reuses) the Swift Photos exporter
+/// with `swiftc`, rebuilding when the embedded source hash changes.
+fn compile_exporter_with_swiftc(cache_root: &Path) -> Result<PathBuf> {
+    let cache = cache_root.join("photo-exporter");
+    if cache.exists() {
+        // Rebuild when the embedded source changed (hash stamp file).
+        let stamp = sha256_hex(PHOTOS_EXPORTER_SWIFT.as_bytes());
+        let stamp_path = cache.with_extension("stamp");
+        if let Ok(existing) = std::fs::read_to_string(&stamp_path) {
+            if existing.trim() == stamp {
+                return Ok(cache);
+            }
+        }
+    }
+    std::fs::create_dir_all(cache_root)?;
+    let src = cache.with_extension("swift");
+    std::fs::write(&src, PHOTOS_EXPORTER_SWIFT)?;
+    let output = std::process::Command::new("/usr/bin/swiftc")
+        .arg("-O")
+        .arg("-o")
+        .arg(&cache)
+        .arg("-framework")
+        .arg("Photos")
+        .arg("-framework")
+        .arg("UniformTypeIdentifiers")
+        .arg(&src)
+        .output()
+        .context("cannot run /usr/bin/swiftc to build the Photos exporter")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "swiftc failed to build the Photos exporter (exit {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .take(20)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    std::fs::write(
+        cache.with_extension("stamp"),
+        sha256_hex(PHOTOS_EXPORTER_SWIFT.as_bytes()),
+    )?;
+    Ok(cache)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -626,6 +556,45 @@ impl SourceProvider for PhotosProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(has_embedded_exporter)]
+    #[test]
+    fn release_build_embeds_prebuilt_exporter() {
+        let bytes = EMBEDDED_EXPORTER.expect("embedded prebuilt exporter must be present");
+        assert!(!bytes.is_empty(), "embedded prebuilt exporter must not be empty");
+    }
+
+    #[test]
+    fn embedded_exporter_is_materialized_without_swiftc() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ripcord-photo-embedded-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ensure_exporter_with(&dir, Some(b"prebuilt-helper-v1")).unwrap();
+        assert_eq!(cache, dir.join("photo-exporter"));
+        assert_eq!(std::fs::read(&cache).unwrap(), b"prebuilt-helper-v1");
+        let mode = std::fs::metadata(&cache).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "materialized helper must be executable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_exporter_replaces_stale_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "ripcord-photo-embedded-stale-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ensure_exporter_with(&dir, Some(b"prebuilt-helper-v1")).unwrap();
+        assert_eq!(std::fs::read(&cache).unwrap(), b"prebuilt-helper-v1");
+
+        let cache = ensure_exporter_with(&dir, Some(b"prebuilt-helper-v2")).unwrap();
+        assert_eq!(std::fs::read(&cache).unwrap(), b"prebuilt-helper-v2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn swift_exporter_requests_read_only_and_escapes_json_fully() {

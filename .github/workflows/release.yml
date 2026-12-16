@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Two native runners: each compiles both the Rust binary and the
+          # Photos helper for its own architecture. Deployment target is
+          # macOS 13 (Ventura) for both slices.
+          - arch: arm64
+            os: macos-15
+            swift_target: arm64-apple-macos13.0
+          - arch: x86_64
+            os: macos-15-intel
+            swift_target: x86_64-apple-macos13.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build Photos exporter (${{ matrix.arch }})
+        run: |
+          mkdir -p dist
+          swiftc -O -target "${{ matrix.swift_target }}" \
+            -o "dist/photos-exporter-${{ matrix.arch }}" \
+            helpers/photos-exporter.swift \
+            -framework Photos -framework UniformTypeIdentifiers
+          codesign --force --sign - "dist/photos-exporter-${{ matrix.arch }}"
+      - name: Build ripcord (${{ matrix.arch }})
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          RIPCORD_PHOTOS_EXPORTER_PREBUILT: ${{ github.workspace }}/dist/photos-exporter-${{ matrix.arch }}
+        run: cargo build --locked --release
+      - name: Smoke test
+        run: ./target/release/ripcord --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ripcord-${{ matrix.arch }}
+          path: target/release/ripcord
+          if-no-files-found: error
+
+  package:
+    name: package (universal)
+    needs: build
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)-dev"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Verify tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          manifest="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "v${manifest}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${manifest}" >&2
+            exit 1
+          fi
+      - name: Create universal binary and tarball
+        id: package
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          mkdir -p pkg dist
+          lipo -create \
+            artifacts/ripcord-arm64/ripcord \
+            artifacts/ripcord-x86_64/ripcord \
+            -output pkg/ripcord
+          codesign --force --sign - pkg/ripcord
+          codesign --verify --verbose=2 pkg/ripcord
+          archs="$(lipo -archs pkg/ripcord)"
+          echo "archive archs: ${archs}"
+          case "${archs}" in
+            *arm64*x86_64*|*x86_64*arm64*) ;;
+            *) echo "universal binary is missing an architecture: ${archs}" >&2; exit 1 ;;
+          esac
+          otool -l pkg/ripcord | grep -A4 LC_BUILD_VERSION | grep minos
+          ./pkg/ripcord --version
+          cp LICENSE README.md pkg/
+          tarball="ripcord-v${version}-macos-universal.tar.gz"
+          tar -czf "dist/${tarball}" -C pkg ripcord LICENSE README.md
+          (cd dist && shasum -a 256 "${tarball}" > SHA256SUMS)
+          echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+          fi
+      - name: Open Homebrew tap update PR
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update"
+            exit 0
+          fi
+          sha="$(awk '{print $1}' dist/SHA256SUMS)"
+          tarball="$(awk '{print $2}' dist/SHA256SUMS)"
+          url="https://github.com/thesmokinator/ripcord/releases/download/${TAG}/${tarball}"
+          branch="ripcord-${VERSION}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/thesmokinator/homebrew-ripcord.git" tap
+          cd tap
+          git checkout -B "$branch"
+          mkdir -p Formula
+          cat > Formula/ripcord.rb <<EOF
+          class Ripcord < Formula
+            desc "Back up iCloud Photos and iCloud Drive to local/NAS/S3"
+            homepage "https://github.com/thesmokinator/ripcord"
+            url "${url}"
+            version "${VERSION}"
+            sha256 "${sha}"
+            license "MIT"
+
+            depends_on macos: ">= :ventura"
+
+            def install
+              bin.install "ripcord"
+            end
+
+            test do
+              assert_match "ripcord #{version}", shell_output("#{bin}/ripcord --version")
+            end
+          end
+          EOF
+          git add Formula/ripcord.rb
+          if git diff --cached --quiet; then
+            echo "formula already up to date"
+            exit 0
+          fi
+          git config user.name "Michele Broggi"
+          git config user.email "213027097+thesmokinator@users.noreply.github.com"
+          git commit -m "ripcord ${VERSION}"
+          git push --force origin "HEAD:${branch}"
+          GH_TOKEN="$TAP_TOKEN" gh pr list --repo thesmokinator/homebrew-ripcord \
+            --head "$branch" --json number --jq '.[0].number' > pr.txt
+          if [ ! -s pr.txt ]; then
+            GH_TOKEN="$TAP_TOKEN" gh pr create --repo thesmokinator/homebrew-ripcord \
+              --base main --head "$branch" \
+              --title "ripcord ${VERSION}" \
+              --body "Automated formula update for ripcord ${TAG}: [release notes](https://github.com/thesmokinator/ripcord/releases/tag/${TAG})."
+          fi
