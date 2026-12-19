@@ -122,13 +122,23 @@ fn staging_fits(available: u64, plaintext_size: u64) -> bool {
         <= available
 }
 
+/// Free space available for staging in `dir`, creating the directory
+/// first. `None` when it cannot be determined (callers then stream).
+fn staging_available(dir: &Path) -> Option<u64> {
+    std::fs::create_dir_all(dir).ok()?;
+    fs2::available_space(dir).ok()
+}
+
 /// Whether `err`, or any cause in its chain, is a disk-full error
-/// (`ENOSPC`), possibly wrapped in encryption context.
+/// (`ENOSPC` or `EDQUOT`), possibly wrapped in encryption context.
 fn is_disk_full(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        })
     })
 }
 
@@ -712,11 +722,13 @@ impl Store for S3Store {
         let fingerprint = crate::s3::resume_fingerprint(size, mtime_secs, &content_sha256);
         let key = self.client.key_for(rel);
         let staging = self.client.staging_path_for(&key, &fingerprint);
-        let available = staging
-            .parent()
-            .and_then(|p| fs2::available_space(p).ok())
-            .unwrap_or(u64::MAX);
-        match ensure_staged_ciphertext(src, passphrase, size, &staging, available)? {
+        let staged = match staging.parent().and_then(staging_available) {
+            Some(available) => {
+                ensure_staged_ciphertext(src, passphrase, size, &staging, available)?
+            }
+            None => None,
+        };
+        match staged {
             Some(staged) => {
                 let result = self.put_file_progress(rel, &staged, mtime, on_progress);
                 if result.is_ok() {
@@ -727,9 +739,9 @@ impl Store for S3Store {
             None => {
                 crate::log::warn(
                     "encrypted_staging_fallback",
-                    serde_json::json!({"key": key, "reason": "insufficient free space for staging ciphertext"}),
+                    serde_json::json!({"key": key, "reason": "staging unavailable: insufficient free space or disk full"}),
                 );
-                self.stream_encrypted_multipart(rel, src, passphrase, size, part_size, on_progress)
+                self.stream_encrypted_multipart(rel, src, passphrase, part_size, on_progress)
             }
         }
     }
@@ -815,7 +827,6 @@ impl S3Store {
         rel: &str,
         src: &Path,
         passphrase: &str,
-        _size: u64,
         part_size: u64,
         on_progress: Option<ProgressHandle>,
     ) -> Result<()> {
@@ -998,6 +1009,18 @@ mod tests {
     }
 
     #[test]
+    fn staging_available_creates_missing_dir_and_rejects_files() {
+        let dir = tempdir("stagingavailable");
+        let missing = dir.join("missing-subdir");
+        assert!(staging_available(&missing).is_some());
+        assert!(missing.is_dir());
+        let file = dir.join("regular-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(staging_available(&file).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn staged_ciphertext_is_reused_and_invalidated() {
         std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
         let dir = tempdir("stagingreuse");
@@ -1046,10 +1069,13 @@ mod tests {
     }
 
     #[test]
-    fn only_enospc_counts_as_disk_full() {
+    fn disk_full_and_quota_exceeded_count_as_space_errors() {
         let full = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC))
             .context("age encryption failed");
         assert!(is_disk_full(&full));
+        let quota = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::QuotaExceeded))
+            .context("age encryption failed");
+        assert!(is_disk_full(&quota));
         let other = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EACCES))
             .context("age encryption failed");
         assert!(!is_disk_full(&other));
