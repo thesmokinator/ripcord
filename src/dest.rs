@@ -109,6 +109,90 @@ fn put_encrypted_staged<T: Store + ?Sized>(
     result
 }
 
+/// Extra free space kept on the staging filesystem beyond the
+/// ciphertext itself, so a nearly-full disk cannot turn a resumable
+/// upload into a failed run.
+const STAGING_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// Whether `available` free bytes fit the worst-case ciphertext of
+/// `plaintext_size` bytes plus the safety margin.
+fn staging_fits(available: u64, plaintext_size: u64) -> bool {
+    crate::s3::ciphertext_upper_bound(plaintext_size)
+        .saturating_add(STAGING_SPACE_MARGIN)
+        <= available
+}
+
+/// Whether `err`, or any cause in its chain, is a disk-full error
+/// (`ENOSPC`), possibly wrapped in encryption context.
+fn is_disk_full(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+    })
+}
+
+/// Ensures a complete age ciphertext of `src` is staged at `staging`,
+/// reusing an existing file only when `passphrase` decrypts it. The
+/// caller must pick a `staging` path unique per source version: reuse
+/// validates the passphrase, not that `src` is still the same file.
+///
+/// Returns `Ok(Some(staging))` when a complete ciphertext is available
+/// (reused or freshly written), `Ok(None)` when `available` free bytes
+/// are insufficient or the disk fills while writing (the caller falls
+/// back to streaming), and `Err` for other failures. The staging file
+/// is only ever written atomically (temporary sibling + rename), so it
+/// never holds a partial ciphertext.
+// Wired into the encrypted upload path by the follow-up task.
+#[allow(dead_code)]
+fn ensure_staged_ciphertext(
+    src: &Path,
+    passphrase: &str,
+    plaintext_size: u64,
+    staging: &Path,
+    available: u64,
+) -> Result<Option<PathBuf>> {
+    let parent = staging
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .with_context(|| format!("cannot create staging directory {}", parent.display()))?;
+    if staging.exists() {
+        if crate::encrypt::can_decrypt_with(staging, passphrase) {
+            return Ok(Some(staging.to_path_buf()));
+        }
+        std::fs::remove_file(staging).with_context(|| {
+            format!("cannot discard stale staged ciphertext {}", staging.display())
+        })?;
+    }
+    if !staging_fits(available, plaintext_size) {
+        return Ok(None);
+    }
+    let (tmp, mut out) = create_temp_sibling(&parent, ".ripcord-cipher-")?;
+    let written = (|| -> Result<()> {
+        crate::encrypt::encrypt_streaming(passphrase, src, &mut out, None)?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    drop(out);
+    let result = written.and_then(|()| {
+        std::fs::rename(&tmp, staging)
+            .with_context(|| format!("cannot finalize staged ciphertext {}", staging.display()))
+    });
+    match result {
+        Ok(()) => Ok(Some(staging.to_path_buf())),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            if is_disk_full(&e) {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Sets atime+mtime of `path` to `t` (best effort). Unix: `utimensat`
 /// via libc (std's `fs::set_times` is still unstable on stable
 /// toolchains); other platforms: no-op.
@@ -855,5 +939,71 @@ mod tests {
             ["a.txt".to_string(), "sub/b.txt".to_string()].into_iter().collect();
         assert_eq!(found, expected);
         assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn staging_fits_requires_ciphertext_plus_margin() {
+        let plain = 10 * 1024 * 1024;
+        let need = crate::s3::ciphertext_upper_bound(plain) + STAGING_SPACE_MARGIN;
+        assert!(staging_fits(need, plain));
+        assert!(!staging_fits(need - 1, plain));
+    }
+
+    #[test]
+    fn staged_ciphertext_is_reused_and_invalidated() {
+        std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
+        let dir = tempdir("stagingreuse");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, vec![3u8; 1024 * 1024]).unwrap();
+        let staging = dir.join("stage.cipher");
+        let size = 1024 * 1024;
+        let first = ensure_staged_ciphertext(&src, "pw", size, &staging, u64::MAX)
+            .unwrap()
+            .unwrap();
+        let hash1 = crate::s3::sha256_file(&first).unwrap();
+        let second = ensure_staged_ciphertext(&src, "pw", size, &staging, u64::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::s3::sha256_file(&second).unwrap(), hash1); // reused, not re-encrypted
+        let third = ensure_staged_ciphertext(&src, "other", size, &staging, u64::MAX)
+            .unwrap()
+            .unwrap();
+        assert_ne!(crate::s3::sha256_file(&third).unwrap(), hash1); // wrong passphrase => re-encrypted
+        assert!(crate::encrypt::can_decrypt_with(&third, "other"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_ciphertext_is_not_created_without_space() {
+        let dir = tempdir("stagingspace");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"payload").unwrap();
+        let staging = dir.join("stage.cipher");
+        let got = ensure_staged_ciphertext(&src, "pw", 7, &staging, 0).unwrap();
+        assert!(got.is_none());
+        assert!(!staging.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_ciphertext_is_absent_after_failed_encryption() {
+        let dir = tempdir("stagingfail");
+        let staging = dir.join("stage.cipher");
+        let missing = dir.join("does-not-exist.bin");
+        assert!(ensure_staged_ciphertext(&missing, "pw", 10, &staging, u64::MAX).is_err());
+        assert!(!staging.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(leftovers.is_empty(), "temporary ciphertext left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_enospc_counts_as_disk_full() {
+        let full = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            .context("age encryption failed");
+        assert!(is_disk_full(&full));
+        let other = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EACCES))
+            .context("age encryption failed");
+        assert!(!is_disk_full(&other));
     }
 }
