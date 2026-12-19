@@ -570,6 +570,569 @@ fn staging_dir() -> Result<PathBuf> {
     anyhow::bail!("cannot create a unique staging directory in {}", base.display())
 }
 
+/// Shared state of one plan run, threaded through its phases.
+struct RunCtx<'a> {
+    cfg: &'a Config,
+    plan: &'a Plan,
+    dry_run: bool,
+    passphrase: Option<String>,
+    store: Box<dyn Store>,
+    _lock: Option<WriteLocks>,
+    state: crate::manifest::State,
+    plan_state_snapshot: PlanState,
+    resumed: bool,
+    run_id: String,
+    root: String,
+    prev_run_root: String,
+    prev_records: HashMap<String, Record>,
+    existing_prev: HashMap<String, u64>,
+    records: Vec<Record>,
+    done_rels: HashSet<String>,
+    flushed_count: usize,
+    chunk_seq: usize,
+    last_flush: Instant,
+    run_started: Instant,
+    progress: crate::progress::Progress,
+    quiet: bool,
+    report: RunReport,
+    seen_rels: HashSet<String>,
+    download_timeout: Duration,
+}
+
+impl<'a> RunCtx<'a> {
+    /// Resolves the destination, credentials, locks and run identity.
+    fn new(
+        cfg: &'a Config,
+        plan: &'a Plan,
+        dry_run: bool,
+        resume: bool,
+        quiet: bool,
+    ) -> Result<Self> {
+        let run_started = Instant::now();
+        let dest = cfg
+            .destination(&plan.destination)
+            .with_context(|| format!("unknown destination '{}'", plan.destination))?;
+        let passphrase = plan.passphrase()?;
+        let store = open_store(dest)?;
+        let _lock = if dry_run {
+            None
+        } else {
+            Some(acquire_write_locks(dest, &plan.name)?)
+        };
+        if !dry_run {
+            cleanup_stale_staging();
+        }
+
+        let mut state = load_state(store.as_ref())?;
+        let plan_state_snapshot = state.plan_mut(&plan.name).clone();
+
+        // Determine run id: resume an interrupted run of this plan when
+        // asked and available, otherwise start a new one.
+        let resumed = resume && plan_state_snapshot.in_progress_run.is_some() && !dry_run;
+        let run_id = if resumed {
+            plan_state_snapshot.in_progress_run.clone().unwrap()
+        } else {
+            new_run_id()
+        };
+        let root = run_root(plan.mode, &run_id);
+        crate::log::info(
+            "run_start",
+            serde_json::json!({"plan": plan.name, "run_id": run_id, "mode": plan.mode.as_str(), "destination": plan.destination, "encrypt": plan.encrypt, "dry_run": dry_run, "resumed": resumed}),
+        );
+        let report = RunReport {
+            plan: plan.name.clone(),
+            run_id: run_id.clone(),
+            mode: plan.mode.as_str().to_string(),
+            destination: dest.id().to_string(),
+            encrypt: plan.encrypt,
+            dry_run,
+            copied: 0,
+            skipped: 0,
+            reused: 0,
+            deleted: 0,
+            errors: 0,
+            bytes_copied: 0,
+            error_details: Vec::new(),
+            resumed,
+        };
+        Ok(RunCtx {
+            cfg,
+            plan,
+            dry_run,
+            passphrase,
+            store,
+            _lock,
+            state,
+            plan_state_snapshot,
+            resumed,
+            run_id,
+            root,
+            prev_run_root: String::new(),
+            prev_records: HashMap::new(),
+            existing_prev: HashMap::new(),
+            records: Vec::new(),
+            done_rels: HashSet::new(),
+            flushed_count: 0,
+            chunk_seq: 0,
+            last_flush: Instant::now(),
+            run_started,
+            progress: crate::progress::Progress::new(&plan.name, quiet),
+            quiet,
+            report,
+            seen_rels: HashSet::new(),
+            download_timeout: Duration::from_secs(cfg.download_timeout(plan)),
+        })
+    }
+
+    /// Seeds from a previous manifest: the previous completed run
+    /// (skip/reuse baseline) and its object existence pre-check.
+    fn seed_previous(&mut self) -> Result<()> {
+        let last_run = self.plan_state_snapshot.last_run.clone();
+        self.prev_records = match &last_run {
+            Some(prev_id) if prev_id != &self.run_id => {
+                let recs = load_manifest(
+                    self.store.as_ref(),
+                    prev_id,
+                    self.plan.mode,
+                    self.plan.encrypt,
+                    self.passphrase.as_deref(),
+                )?
+                .unwrap_or_default();
+                recs.into_iter().map(|r| (r.rel.clone(), r)).collect()
+            }
+            _ => HashMap::new(),
+        };
+        self.prev_run_root = match &last_run {
+            Some(prev_id) => run_root(self.plan.mode, prev_id),
+            None => String::new(),
+        };
+        // Parallel existence pre-check: one pass over the previous run's
+        // objects (workers hide round-trip latency), then the per-item loop
+        // consults these stored sizes instead of a serial HEAD per file.
+        // Sizes matter: existence alone would silently accept a truncated
+        // destination object as the unchanged previous version.
+        let keys: Vec<String> = self
+            .prev_records
+            .values()
+            .filter(|p| p.status != Status::Error && p.status != Status::Deleted)
+            .map(|p| {
+                p.ref_key
+                    .clone()
+                    .unwrap_or_else(|| object_key(&self.prev_run_root, &p.name, self.plan.encrypt))
+            })
+            .collect();
+        self.existing_prev = if keys.is_empty() {
+            HashMap::new()
+        } else {
+            let workers = head_workers();
+            self.progress.verifying_start(keys.len(), workers);
+            let counter = self.progress.verify_counter();
+            self.store
+                .head_many_detailed(&keys, workers, Some(&counter))
+                .into_iter()
+                .filter_map(|(k, r)| match r {
+                    Ok(Some(size)) => Some((k, size)),
+                    _ => None,
+                })
+                .collect()
+        };
+        Ok(())
+    }
+
+    /// Loads the interrupted run's manifest records when resuming, so
+    /// already recorded items are not processed again.
+    fn load_resumed_records(&mut self) -> Result<()> {
+        if self.resumed {
+            if let Some(recs) = load_manifest(
+                self.store.as_ref(),
+                &self.run_id,
+                self.plan.mode,
+                self.plan.encrypt,
+                self.passphrase.as_deref(),
+            )? {
+                for r in recs {
+                    if r.status != Status::Error {
+                        self.done_rels.insert(r.rel.clone());
+                    }
+                    self.records.push(r);
+                }
+            }
+        }
+        // Chunked manifest flushing starts from what the interrupted run
+        // already wrote.
+        self.flushed_count = self.records.len();
+        self.chunk_seq = if self.resumed {
+            manifest_chunk_keys(self.store.as_ref(), &self.run_id, self.plan.mode)?.len()
+        } else {
+            0
+        };
+        self.last_flush = Instant::now();
+        self.seen_rels = self.done_rels.clone();
+        Ok(())
+    }
+
+    /// Persists the in-progress run so an interrupted run can be resumed.
+    fn mark_in_progress(&mut self) -> Result<()> {
+        if !self.dry_run {
+            let ps = self.state.plan_mut(&self.plan.name);
+            ps.in_progress_run = Some(self.run_id.clone());
+            save_state(self.store.as_ref(), &self.state)?;
+        }
+        Ok(())
+    }
+
+    /// Persists the unwritten manifest tail as one append-only chunk when
+    /// due: `force`, 500 pending records, or 5 minutes since the last
+    /// flush. Records accumulate in memory instead of rewriting and
+    /// re-encrypting the whole manifest. Intermediate failures are
+    /// non-fatal warnings (the tail stays buffered and is retried at the
+    /// next flush); only the final, forced flush is fatal.
+    fn flush_chunk(&mut self, force: bool) -> Result<()> {
+        if self.dry_run {
+            return Ok(());
+        }
+        let pending = self.records.len().saturating_sub(self.flushed_count);
+        let due = force
+            || pending >= 500
+            || (self.flushed_count > 0 && self.last_flush.elapsed() >= Duration::from_secs(300));
+        if !due || (pending == 0 && self.flushed_count > 0) {
+            return Ok(());
+        }
+        write_manifest_chunk(
+            self.store.as_ref(),
+            &self.run_id,
+            self.plan.mode,
+            self.plan.encrypt,
+            self.passphrase.as_deref(),
+            self.chunk_seq,
+            &self.records[self.flushed_count..],
+        )?;
+        self.chunk_seq += 1;
+        self.flushed_count = self.records.len();
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    /// Runs every source provider's items for the plan.
+    fn process_sources(&mut self) {
+        let providers = build_providers(self.cfg, self.plan, self.quiet);
+        for provider in &providers {
+            self.progress.enumerating(provider.label(), provider.count_hint());
+            provider.kickoff_downloads();
+            for item in provider.items() {
+                match item {
+                    SourceItem::Error { rel, message, label } => {
+                        self.handle_item_error(rel, message, label)
+                    }
+                    SourceItem::File(file) => self.handle_file(file),
+                }
+            }
+        }
+    }
+
+    /// Records an enumeration error for one item.
+    fn handle_item_error(&mut self, rel: String, message: String, label: String) {
+        let name = record_name(self.plan, self.passphrase.as_deref(), &rel);
+        crate::log::warn(
+            "item_failed",
+            serde_json::json!({"plan": self.plan.name, "stage": "enumerate", "rel": log_rel(self.plan, &rel, &name), "encrypted": self.plan.encrypt, "error": message}),
+        );
+        self.progress.error(&rel, false, &message);
+        self.records.push(Record::error(&label, &rel, &name, &message));
+        self.report.errors += 1;
+        self.report.error_details.push(format!("{rel}: {message}"));
+        self.seen_rels.insert(rel);
+    }
+
+    /// Processes one enumerated file: filters, materialization, storing
+    /// and manifest flushing.
+    fn handle_file(&mut self, mut file: SourceFile) {
+        if is_excluded(&self.plan.exclude, &file.rel) {
+            self.progress.item(&file.rel, false, 0, false);
+            return;
+        }
+        if !self.cfg.plan_include_hidden(self.plan) && is_hidden_path(&file.rel) {
+            self.progress.item(&file.rel, false, 0, false);
+            return;
+        }
+        self.seen_rels.insert(file.rel.clone());
+        if self.done_rels.contains(&file.rel) {
+            self.progress.item(&file.rel, file.downloaded, 0, false);
+            return; // already recorded by the interrupted run
+        }
+        // Unchanged by placeholder metadata alone? Skip without
+        // materializing (downloading) the file. Otherwise engine-driven
+        // materialization: the progress reporter tracks the in-flight
+        // download and stalls fail fast inside `materialize`.
+        let outcome = 'process: {
+            if file.materialize {
+                if let Some(rec) = metadata_skip_record(
+                    self.plan,
+                    self.store.as_ref(),
+                    &self.root,
+                    &self.prev_run_root,
+                    self.prev_records.get(&file.rel),
+                    &self.existing_prev,
+                    self.passphrase.as_deref(),
+                    &file,
+                    self.dry_run,
+                ) {
+                    break 'process Ok(rec);
+                }
+                let rel_for_progress = file.rel.clone();
+                let mat = {
+                    let mut on_wait = |_p: &Path, bytes: u64, expected: Option<u64>| {
+                        let hinted = expected.or_else(|| {
+                            self.prev_records
+                                .get(&rel_for_progress)
+                                .map(|r| r.size)
+                                .filter(|s| *s > 0)
+                        });
+                        self.progress.waiting(&rel_for_progress, bytes, hinted);
+                    };
+                    crate::source::materialize(
+                        &file.local_path,
+                        self.download_timeout,
+                        Some(&mut on_wait),
+                    )
+                };
+                match mat {
+                    Ok((real_path, downloaded)) => {
+                        file.local_path = real_path;
+                        file.downloaded = downloaded;
+                        if let Ok(m) = std::fs::metadata(&file.local_path) {
+                            file.size = m.len();
+                            file.mtime = m.modified().ok();
+                        }
+                    }
+                    Err(e) => {
+                        self.record_materialize_error(&file, e);
+                        return;
+                    }
+                }
+            }
+            self.progress.file_started(&file.rel, file.size);
+            process_file(
+                self.plan,
+                self.store.as_ref(),
+                &self.root,
+                &self.prev_run_root,
+                self.prev_records.get(&file.rel),
+                &self.existing_prev,
+                self.passphrase.as_deref(),
+                self.dry_run,
+                &file,
+                &mut self.progress,
+            )
+        };
+        self.record_outcome(&file, outcome);
+        self.flush_with_warning();
+    }
+
+    /// Records a materialization failure for `file` and flushes the
+    /// manifest tail (best effort).
+    fn record_materialize_error(&mut self, file: &SourceFile, e: anyhow::Error) {
+        let name = record_name(self.plan, self.passphrase.as_deref(), &file.rel);
+        crate::log::warn(
+            "item_failed",
+            serde_json::json!({"plan": self.plan.name, "stage": "materialize", "rel": log_rel(self.plan, &file.rel, &name), "encrypted": self.plan.encrypt, "error": format!("{e:#}")}),
+        );
+        self.progress.error(&file.rel, false, &format!("{e:#}"));
+        self.records.push(Record::error(
+            &file.source_label,
+            &file.rel,
+            &name,
+            format!("{e:#}"),
+        ));
+        self.report.errors += 1;
+        self.report.error_details.push(format!("{}: {e:#}", file.rel));
+        self.flush_with_warning();
+    }
+
+    /// Folds one processed file's outcome into the report, progress and
+    /// manifest records (evicting the local iCloud copy when configured).
+    fn record_outcome(&mut self, file: &SourceFile, outcome: Result<Record>) {
+        match outcome {
+            Ok(rec) => {
+                match rec.status {
+                    Status::Copied => {
+                        self.report.copied += 1;
+                        self.report.bytes_copied += rec.size;
+                    }
+                    Status::Skipped => self.report.skipped += 1,
+                    Status::Reused => self.report.reused += 1,
+                    Status::Error => {
+                        self.report.errors += 1;
+                        if let Some(e) = &rec.error {
+                            self.report.error_details.push(format!("{}: {e}", rec.rel));
+                        }
+                    }
+                    Status::Deleted => self.report.deleted += 1,
+                }
+                self.progress.item(
+                    &rec.rel,
+                    rec.downloaded,
+                    if rec.status == Status::Copied { rec.size } else { 0 },
+                    rec.status == Status::Error,
+                );
+                // Reclaim local space: the object is safely stored
+                // (copied/skipped/reused all verify presence), so evict
+                // the iCloud copy.
+                if self.cfg.plan_evict_after_copy(self.plan)
+                    && file.materialize
+                    && rec.downloaded
+                    && matches!(
+                        rec.status,
+                        Status::Copied | Status::Skipped | Status::Reused
+                    )
+                {
+                    if let Err(e) = crate::macos::evict(&file.local_path) {
+                        self.progress.info_line(&format!(
+                            "[{}] warning: could not evict {}: {e:#}",
+                            self.plan.name, file.rel
+                        ));
+                    }
+                }
+                self.records.push(rec);
+            }
+            Err(e) => {
+                let name = record_name(self.plan, self.passphrase.as_deref(), &file.rel);
+                crate::log::warn(
+                    "item_failed",
+                    serde_json::json!({"plan": self.plan.name, "stage": "store", "rel": log_rel(self.plan, &file.rel, &name), "encrypted": self.plan.encrypt, "error": format!("{e:#}")}),
+                );
+                self.progress.error(&file.rel, file.downloaded, &format!("{e:#}"));
+                self.records.push(Record::error(
+                    &file.source_label,
+                    &file.rel,
+                    &name,
+                    format!("{e:#}"),
+                ));
+                self.report.errors += 1;
+                self.report.error_details.push(format!("{}: {e:#}", file.rel));
+            }
+        }
+    }
+
+    /// Best-effort intermediate manifest flush: failures warn and keep
+    /// the tail buffered for the next attempt.
+    fn flush_with_warning(&mut self) {
+        if let Err(e) = self.flush_chunk(false) {
+            self.progress.info_line(&format!(
+                "[{}] warning: manifest flush failed (will retry): {e:#}",
+                self.plan.name
+            ));
+            crate::log::warn(
+                "manifest_flush_failed",
+                serde_json::json!({"plan": self.plan.name, "run_id": self.run_id, "error": format!("{e:#}")}),
+            );
+        }
+    }
+
+    /// Mirrors deletions: items present in the previous run but gone now
+    /// are moved to `Deleted/` (or just counted in a dry run).
+    fn mirror_deletions(&mut self) -> Result<()> {
+        if self.plan.mode.is_mirrored() && !self.dry_run {
+            for (rel, prev) in &self.prev_records {
+                if self.seen_rels.contains(rel) || prev.status == Status::Error {
+                    continue;
+                }
+                let prev_key = object_key(&self.prev_run_root, &prev.name, self.plan.encrypt);
+                let deleted_key = object_key("Deleted", &prev.name, self.plan.encrypt);
+                // Copy first, verify the Deleted object really landed,
+                // and only then delete the live copy: a failed or lying
+                // copy must never destroy the only remaining version.
+                let move_result = (|| -> Result<()> {
+                    self.store.copy(&prev_key, &deleted_key)?;
+                    match self.store.head_size(&deleted_key)? {
+                        Some(_) => {}
+                        None => anyhow::bail!(
+                            "copied object missing at {deleted_key} after copy from {prev_key}"
+                        ),
+                    }
+                    self.store.delete(&prev_key)
+                })();
+                match move_result {
+                    Ok(()) => {
+                        let mut rec = prev.clone();
+                        rec.status = Status::Deleted;
+                        rec.ref_key = Some(deleted_key);
+                        rec.error = None;
+                        self.records.push(rec);
+                        self.report.deleted += 1;
+                    }
+                    Err(e) => {
+                        let mut rec = prev.clone();
+                        rec.status = Status::Error;
+                        rec.error = Some(format!("mirror delete failed: {e:#}"));
+                        self.records.push(rec);
+                        self.report.errors += 1;
+                        self.report.error_details.push(format!("{rel}: mirror delete failed: {e:#}"));
+                    }
+                }
+            }
+        } else if self.plan.mode.is_mirrored() && self.dry_run {
+            for rel in self.prev_records.keys() {
+                if !self.seen_rels.contains(rel) {
+                    self.report.deleted += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finishes the run: final flush, root manifest, restore kit, state
+    /// bookkeeping and end-of-run reporting.
+    fn finalize(mut self) -> Result<RunReport> {
+        if !self.dry_run {
+            self.flush_chunk(true)?;
+            // Encrypted incremental trees get a consolidated root-level
+            // manifest copy so the shipped restore.sh finds it without
+            // knowing run ids (written once at the end, not per flush).
+            if self.plan.encrypt && !self.plan.mode.is_snapshot() {
+                let bytes = records_to_bytes(&self.records)?;
+                let enc = crate::encrypt::encrypt_bytes(
+                    self.passphrase.as_deref().unwrap(),
+                    &bytes,
+                )?;
+                self.store.put_bytes("manifest.jsonl.age", &enc)?;
+            }
+            if self.plan.encrypt {
+                let kit_dir = staging_dir()?.join(format!("restorekit-{}", self.plan.name));
+                crate::encrypt::write_restore_kit(&kit_dir)?;
+                let kit_root = if self.plan.mode.is_snapshot() {
+                    run_root(self.plan.mode, &self.run_id)
+                } else {
+                    String::new()
+                };
+                for name in ["RESTORE.md", "restore.sh"] {
+                    let bytes = std::fs::read(kit_dir.join(name))?;
+                    let key = if kit_root.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{kit_root}/{name}")
+                    };
+                    self.store.put_bytes(&key, &bytes)?;
+                }
+            }
+            let ps = self.state.plan_mut(&self.plan.name);
+            ps.last_run = Some(self.run_id.clone());
+            ps.in_progress_run = None;
+            ps.last_finished_at = Some(chrono::Utc::now().to_rfc3339());
+            if self.plan.mode.is_snapshot() && !ps.snapshots.contains(&self.run_id) {
+                ps.snapshots.push(self.run_id.clone());
+            }
+            save_state(self.store.as_ref(), &self.state)?;
+        }
+        crate::log::info(
+            "run_end",
+            serde_json::json!({"plan": self.report.plan, "run_id": self.report.run_id, "copied": self.report.copied, "skipped": self.report.skipped, "reused": self.report.reused, "deleted": self.report.deleted, "errors": self.report.errors, "bytes_copied": self.report.bytes_copied, "duration_ms": self.run_started.elapsed().as_millis() as u64}),
+        );
+        self.progress.finish();
+        Ok(self.report)
+    }
+}
+
 /// Executes one plan. Returns a report; per-item errors are recorded in
 /// the manifest and the report, and do not abort the run.
 pub fn run_plan(
@@ -579,476 +1142,16 @@ pub fn run_plan(
     resume: bool,
     quiet: bool,
 ) -> Result<RunReport> {
-    let run_started = Instant::now();
-    let dest = cfg
-        .destination(&plan.destination)
-        .with_context(|| format!("unknown destination '{}'", plan.destination))?;
-    let passphrase = plan.passphrase()?;
-    let store = open_store(dest)?;
-    let _lock = if dry_run {
-        None
-    } else {
-        Some(acquire_write_locks(dest, &plan.name)?)
-    };
-    if !dry_run {
-        cleanup_stale_staging();
-    }
+    let mut ctx = RunCtx::new(cfg, plan, dry_run, resume, quiet)?;
 
-    let mut state = load_state(store.as_ref())?;
-    let plan_state_snapshot = state.plan_mut(&plan.name).clone();
+    ctx.seed_previous()?;
+    ctx.load_resumed_records()?;
 
-    // Determine run id: resume an interrupted run of this plan when asked
-    // and available, otherwise start a new one.
-    let resumed = resume && plan_state_snapshot.in_progress_run.is_some() && !dry_run;
-    let run_id = if resumed {
-        plan_state_snapshot.in_progress_run.clone().unwrap()
-    } else {
-        new_run_id()
-    };
-    let root = run_root(plan.mode, &run_id);
-    crate::log::info(
-        "run_start",
-        serde_json::json!({"plan": plan.name, "run_id": run_id, "mode": plan.mode.as_str(), "destination": plan.destination, "encrypt": plan.encrypt, "dry_run": dry_run, "resumed": resumed}),
-    );
+    ctx.mark_in_progress()?;
 
-    // Seed from a previous manifest: previous completed run (skip/reuse
-    // baseline) and, when resuming, the interrupted run's records.
-    let prev_records: HashMap<String, Record> = match &plan_state_snapshot.last_run {
-        Some(prev_id) if prev_id != &run_id => {
-            let recs = load_manifest(store.as_ref(), prev_id, plan.mode, plan.encrypt, passphrase.as_deref())?
-                .unwrap_or_default();
-            recs.into_iter().map(|r| (r.rel.clone(), r)).collect()
-        }
-        _ => HashMap::new(),
-    };
-    let prev_run_root: String = match &plan_state_snapshot.last_run {
-        Some(prev_id) => run_root(plan.mode, prev_id),
-        None => String::new(),
-    };
-    let mut progress = crate::progress::Progress::new(&plan.name, quiet);
-    // Parallel existence pre-check: one pass over the previous run's
-    // objects (workers hide round-trip latency), then the per-item loop
-    // consults these stored sizes instead of a serial HEAD per file.
-    // Sizes matter: existence alone would silently accept a truncated
-    // destination object as the unchanged previous version.
-    let existing_prev: HashMap<String, u64> = {
-        let keys: Vec<String> = prev_records
-            .values()
-            .filter(|p| p.status != Status::Error && p.status != Status::Deleted)
-            .map(|p| {
-                p.ref_key
-                    .clone()
-                    .unwrap_or_else(|| object_key(&prev_run_root, &p.name, plan.encrypt))
-            })
-            .collect();
-        if keys.is_empty() {
-            HashMap::new()
-        } else {
-            let workers = head_workers();
-            progress.verifying_start(keys.len(), workers);
-            let counter = progress.verify_counter();
-            store
-                .head_many_detailed(&keys, workers, Some(&counter))
-                .into_iter()
-                .filter_map(|(k, r)| match r {
-                    Ok(Some(size)) => Some((k, size)),
-                    _ => None,
-                })
-                .collect()
-        }
-    };
-    let mut records: Vec<Record> = Vec::new();
-    let mut done_rels: HashSet<String> = HashSet::new();
-    if resumed {
-        if let Some(recs) = load_manifest(
-            store.as_ref(),
-            &run_id,
-            plan.mode,
-            plan.encrypt,
-            passphrase.as_deref(),
-        )? {
-            for r in recs {
-                if r.status != Status::Error {
-                    done_rels.insert(r.rel.clone());
-                }
-                records.push(r);
-            }
-        }
-    }
-
-    if !dry_run {
-        let ps = state.plan_mut(&plan.name);
-        ps.in_progress_run = Some(run_id.clone());
-        save_state(store.as_ref(), &state)?;
-    }
-
-    let providers = build_providers(cfg, plan, quiet);
-    let download_timeout = Duration::from_secs(cfg.download_timeout(plan));
-    let mut report = RunReport {
-        plan: plan.name.clone(),
-        run_id: run_id.clone(),
-        mode: plan.mode.as_str().to_string(),
-        destination: dest.id().to_string(),
-        encrypt: plan.encrypt,
-        dry_run,
-        copied: 0,
-        skipped: 0,
-        reused: 0,
-        deleted: 0,
-        errors: 0,
-        bytes_copied: 0,
-        error_details: Vec::new(),
-        resumed,
-    };
-    let mut seen_rels: HashSet<String> = done_rels.clone();
-    // Chunked manifest flushing: records accumulate in memory; every
-    // 500 records or 5 minutes the unwritten tail is persisted as one
-    // append-only chunk (individually encrypted when needed), instead
-    // of rewriting and re-encrypting the whole manifest. Intermediate
-    // failures are non-fatal warnings (the tail stays buffered and is
-    // retried at the next flush); only the final flush is fatal.
-    let mut flushed_count = records.len();
-    let mut chunk_seq = if resumed {
-        manifest_chunk_keys(store.as_ref(), &run_id, plan.mode)?.len()
-    } else {
-        0
-    };
-    let mut last_flush = Instant::now();
-    let flush_chunk = |store: &dyn Store,
-                           records: &[Record],
-                           flushed_count: &mut usize,
-                           chunk_seq: &mut usize,
-                           last_flush: &mut Instant,
-                           force: bool|
-     -> Result<()> {
-        if dry_run {
-            return Ok(());
-        }
-        let pending = records.len().saturating_sub(*flushed_count);
-        let due = force
-            || pending >= 500
-            || (*flushed_count > 0 && last_flush.elapsed() >= Duration::from_secs(300));
-        if !due || (pending == 0 && *flushed_count > 0) {
-            return Ok(());
-        }
-        write_manifest_chunk(
-            store,
-            &run_id,
-            plan.mode,
-            plan.encrypt,
-            passphrase.as_deref(),
-            *chunk_seq,
-            &records[*flushed_count..],
-        )?;
-        *chunk_seq += 1;
-        *flushed_count = records.len();
-        *last_flush = Instant::now();
-        Ok(())
-    };
-
-    for provider in &providers {
-        progress.enumerating(provider.label(), provider.count_hint());
-        provider.kickoff_downloads();
-        'items: for item in provider.items() {
-            match item {
-                SourceItem::Error { rel, message, label } => {
-                    let name = record_name(plan, passphrase.as_deref(), &rel);
-                    crate::log::warn(
-                        "item_failed",
-                        serde_json::json!({"plan": plan.name, "stage": "enumerate", "rel": log_rel(plan, &rel, &name), "encrypted": plan.encrypt, "error": message}),
-                    );
-                    progress.error(&rel, false, &message);
-                    records.push(Record::error(&label, &rel, &name, &message));
-                    report.errors += 1;
-                    report.error_details.push(format!("{rel}: {message}"));
-                    seen_rels.insert(rel);
-                }
-                SourceItem::File(mut file) => {
-                    if is_excluded(&plan.exclude, &file.rel) {
-                        progress.item(&file.rel, false, 0, false);
-                        continue;
-                    }
-                    if !cfg.plan_include_hidden(plan) && is_hidden_path(&file.rel) {
-                        progress.item(&file.rel, false, 0, false);
-                        continue;
-                    }
-                    seen_rels.insert(file.rel.clone());
-                    if done_rels.contains(&file.rel) {
-                        progress.item(&file.rel, file.downloaded, 0, false);
-                        continue; // already recorded by the interrupted run
-                    }
-                    // Unchanged by placeholder metadata alone? Skip
-                    // without materializing (downloading) the file.
-                    // Otherwise engine-driven materialization: the
-                    // progress reporter tracks the in-flight download
-                    // and stalls fail fast inside `materialize`.
-                    let outcome = 'process: {
-                        if file.materialize {
-                            if let Some(rec) = metadata_skip_record(
-                                plan,
-                                store.as_ref(),
-                                &root,
-                                &prev_run_root,
-                                prev_records.get(&file.rel),
-                                &existing_prev,
-                                passphrase.as_deref(),
-                                &file,
-                                dry_run,
-                            ) {
-                                break 'process Ok(rec);
-                            }
-                            let rel_for_progress = file.rel.clone();
-                            let mut on_wait = |_p: &Path, bytes: u64, expected: Option<u64>| {
-                                let hinted = expected.or_else(|| {
-                                    prev_records
-                                        .get(&rel_for_progress)
-                                        .map(|r| r.size)
-                                        .filter(|s| *s > 0)
-                                });
-                                progress.waiting(&rel_for_progress, bytes, hinted);
-                            };
-                            let mat = crate::source::materialize(
-                                &file.local_path,
-                                download_timeout,
-                                Some(&mut on_wait),
-                            );
-                            match mat {
-                                Ok((real_path, downloaded)) => {
-                                    file.local_path = real_path;
-                                    file.downloaded = downloaded;
-                                    if let Ok(m) = std::fs::metadata(&file.local_path) {
-                                        file.size = m.len();
-                                        file.mtime = m.modified().ok();
-                                    }
-                                }
-                                Err(e) => {
-                                    let name =
-                                        record_name(plan, passphrase.as_deref(), &file.rel);
-                                    crate::log::warn(
-                                        "item_failed",
-                                        serde_json::json!({"plan": plan.name, "stage": "materialize", "rel": log_rel(plan, &file.rel, &name), "encrypted": plan.encrypt, "error": format!("{e:#}")}),
-                                    );
-                                    progress.error(&file.rel, false, &format!("{e:#}"));
-                                    records.push(Record::error(
-                                        &file.source_label,
-                                        &file.rel,
-                                        &name,
-                                        format!("{e:#}"),
-                                    ));
-                                    report.errors += 1;
-                                    report.error_details.push(format!("{}: {e:#}", file.rel));
-                                    if let Err(e) = flush_chunk(
-                                        store.as_ref(),
-                                        &records,
-                                        &mut flushed_count,
-                                        &mut chunk_seq,
-                                        &mut last_flush,
-                                        false,
-                                    ) {
-                                        progress.info_line(&format!(
-                                            "[{}] warning: manifest flush failed (will retry): {e:#}",
-                                            plan.name
-                                        ));
-                                        crate::log::warn(
-                                            "manifest_flush_failed",
-                                            serde_json::json!({"plan": plan.name, "run_id": run_id, "error": format!("{e:#}")}),
-                                        );
-                                    }
-                                    continue 'items;
-                                }
-                            }
-                        }
-                        progress.file_started(&file.rel, file.size);
-                        process_file(
-                            plan,
-                            store.as_ref(),
-                            &root,
-                            &prev_run_root,
-                            prev_records.get(&file.rel),
-                            &existing_prev,
-                            passphrase.as_deref(),
-                            dry_run,
-                            &file,
-                            &mut progress,
-                        )
-                    };
-                    match outcome {
-                        Ok(rec) => {
-                            match rec.status {
-                                Status::Copied => {
-                                    report.copied += 1;
-                                    report.bytes_copied += rec.size;
-                                }
-                                Status::Skipped => report.skipped += 1,
-                                Status::Reused => report.reused += 1,
-                                Status::Error => {
-                                    report.errors += 1;
-                                    if let Some(e) = &rec.error {
-                                        report.error_details.push(format!("{}: {e}", rec.rel));
-                                    }
-                                }
-                                Status::Deleted => report.deleted += 1,
-                            }
-                            progress.item(
-                                &rec.rel,
-                                rec.downloaded,
-                                if rec.status == Status::Copied { rec.size } else { 0 },
-                                rec.status == Status::Error,
-                            );
-                            // Reclaim local space: the object is safely
-                            // stored (copied/skipped/reused all verify
-                            // presence), so evict the iCloud copy.
-                            if cfg.plan_evict_after_copy(plan)
-                                && file.materialize
-                                && rec.downloaded
-                                && matches!(
-                                    rec.status,
-                                    Status::Copied | Status::Skipped | Status::Reused
-                                )
-                            {
-                                if let Err(e) = crate::macos::evict(&file.local_path) {
-                                    progress.info_line(&format!(
-                                        "[{}] warning: could not evict {}: {e:#}",
-                                        plan.name, file.rel
-                                    ));
-                                }
-                            }
-                            records.push(rec);
-                        }
-                        Err(e) => {
-                            let name = record_name(plan, passphrase.as_deref(), &file.rel);
-                            crate::log::warn(
-                                "item_failed",
-                                serde_json::json!({"plan": plan.name, "stage": "store", "rel": log_rel(plan, &file.rel, &name), "encrypted": plan.encrypt, "error": format!("{e:#}")}),
-                            );
-                            progress.error(&file.rel, file.downloaded, &format!("{e:#}"));
-                            records.push(Record::error(
-                                &file.source_label,
-                                &file.rel,
-                                &name,
-                                format!("{e:#}"),
-                            ));
-                            report.errors += 1;
-                            report.error_details.push(format!("{}: {e:#}", file.rel));
-                        }
-                    }
-                    if let Err(e) = flush_chunk(
-                        store.as_ref(),
-                        &records,
-                        &mut flushed_count,
-                        &mut chunk_seq,
-                        &mut last_flush,
-                        false,
-                    ) {
-                        progress.info_line(&format!(
-                            "[{}] warning: manifest flush failed (will retry): {e:#}",
-                            plan.name
-                        ));
-                        crate::log::warn(
-                            "manifest_flush_failed",
-                            serde_json::json!({"plan": plan.name, "run_id": run_id, "error": format!("{e:#}")}),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // Mirrored deletions: items present in the previous run but gone now.
-    if plan.mode.is_mirrored() && !dry_run {
-        for (rel, prev) in &prev_records {
-            if seen_rels.contains(rel) || prev.status == Status::Error {
-                continue;
-            }
-            let prev_key = object_key(&prev_run_root, &prev.name, plan.encrypt);
-            let deleted_key = object_key("Deleted", &prev.name, plan.encrypt);
-            // Copy first, verify the Deleted object really landed,
-            // and only then delete the live copy: a failed or lying
-            // copy must never destroy the only remaining version.
-            let move_result = (|| -> Result<()> {
-                store.copy(&prev_key, &deleted_key)?;
-                match store.head_size(&deleted_key)? {
-                    Some(_) => {}
-                    None => anyhow::bail!(
-                        "copied object missing at {deleted_key} after copy from {prev_key}"
-                    ),
-                }
-                store.delete(&prev_key)
-            })();
-            match move_result {
-                Ok(()) => {
-                    let mut rec = prev.clone();
-                    rec.status = Status::Deleted;
-                    rec.ref_key = Some(deleted_key);
-                    rec.error = None;
-                    records.push(rec);
-                    report.deleted += 1;
-                }
-                Err(e) => {
-                    let mut rec = prev.clone();
-                    rec.status = Status::Error;
-                    rec.error = Some(format!("mirror delete failed: {e:#}"));
-                    records.push(rec);
-                    report.errors += 1;
-                    report.error_details.push(format!("{rel}: mirror delete failed: {e:#}"));
-                }
-            }
-        }
-    } else if plan.mode.is_mirrored() && dry_run {
-        for rel in prev_records.keys() {
-            if !seen_rels.contains(rel) {
-                report.deleted += 1;
-            }
-        }
-    }
-
-    if !dry_run {
-        flush_chunk(
-            store.as_ref(),
-            &records,
-            &mut flushed_count,
-            &mut chunk_seq,
-            &mut last_flush,
-            true,
-        )?;
-        // Encrypted incremental trees get a consolidated root-level
-        // manifest copy so the shipped restore.sh finds it without
-        // knowing run ids (written once at the end, not per flush).
-        if plan.encrypt && !plan.mode.is_snapshot() {
-            let bytes = records_to_bytes(&records)?;
-            let enc =
-                crate::encrypt::encrypt_bytes(passphrase.as_deref().unwrap(), &bytes)?;
-            store.put_bytes("manifest.jsonl.age", &enc)?;
-        }
-        if plan.encrypt {
-            let kit_dir = staging_dir()?.join(format!("restorekit-{}", plan.name));
-            crate::encrypt::write_restore_kit(&kit_dir)?;
-            let kit_root = if plan.mode.is_snapshot() { run_root(plan.mode, &run_id) } else { String::new() };
-            for name in ["RESTORE.md", "restore.sh"] {
-                let bytes = std::fs::read(kit_dir.join(name))?;
-                let key = if kit_root.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{kit_root}/{name}")
-                };
-                store.put_bytes(&key, &bytes)?;
-            }
-        }
-        let ps = state.plan_mut(&plan.name);
-        ps.last_run = Some(run_id.clone());
-        ps.in_progress_run = None;
-        ps.last_finished_at = Some(chrono::Utc::now().to_rfc3339());
-        if plan.mode.is_snapshot() && !ps.snapshots.contains(&run_id) {
-            ps.snapshots.push(run_id.clone());
-        }
-        save_state(store.as_ref(), &state)?;
-    }
-    crate::log::info(
-        "run_end",
-        serde_json::json!({"plan": report.plan, "run_id": report.run_id, "copied": report.copied, "skipped": report.skipped, "reused": report.reused, "deleted": report.deleted, "errors": report.errors, "bytes_copied": report.bytes_copied, "duration_ms": run_started.elapsed().as_millis() as u64}),
-    );
-    progress.finish();
-    Ok(report)
+    ctx.process_sources();
+    ctx.mirror_deletions()?;
+    ctx.finalize()
 }
 
 /// Path value for structured operational logs: for encrypted plans
