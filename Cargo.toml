@@ -1,6 +1,6 @@
 [package]
 name = "ripcord"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Backup CLI for iCloud Photos and iCloud Drive to local/NAS/SMB/NFS folders and S3, with optional age encryption"
 license = "MIT"
