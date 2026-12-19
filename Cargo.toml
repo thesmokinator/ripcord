@@ -7,6 +7,8 @@ license = "MIT"
 readme = "README.md"
 repository = "https://github.com/thesmokinator/ripcord"
 rust-version = "1.85"
+keywords = ["icloud", "backup", "s3", "nas", "photos"]
+categories = ["command-line-utilities", "filesystem", "network-programming", "os::macos-apis"]
 
 [[bin]]
 name = "ripcord"
