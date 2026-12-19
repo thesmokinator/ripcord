@@ -495,10 +495,12 @@ fn head_workers() -> usize {
 }
 
 /// Removes staging leftovers (`ripcord-stage-*` dirs, `ripcord-enc-*`
-/// files) from other, dead ripcord processes older than one hour.
+/// files) from other, dead ripcord processes older than one hour, plus
+/// stale ciphertext staging next to the multipart resume state.
 /// Best-effort: concurrent runs of this process keep their own paths
 /// (pid-scoped names), and fresh entries are never touched.
 fn cleanup_stale_staging() {
+    crate::s3::cleanup_stale_ciphertext_staging();
     let tmp = std::env::temp_dir();
     let Ok(rd) = std::fs::read_dir(&tmp) else {
         return;
