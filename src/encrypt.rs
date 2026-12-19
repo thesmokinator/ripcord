@@ -193,6 +193,15 @@ pub fn decrypt_file(passphrase: &str, src: &Path, dst: &Path) -> Result<()> {
     decrypt_file_progress(passphrase, src, dst, None)
 }
 
+/// Builds a scrypt identity for `passphrase`, honoring the configured
+/// decryption work-factor cap (see `DEFAULT_MAX_DECRYPT_LOG_N`).
+fn scrypt_identity(passphrase: &str, max_log_n: u8) -> age::scrypt::Identity {
+    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
+    let mut identity = age::scrypt::Identity::new(secret);
+    identity.set_max_work_factor(max_log_n);
+    identity
+}
+
 /// Builds the excessive-work diagnostic for a refused scrypt
 /// decryption, naming the required/effective work factors and the
 /// approximate RAM the required factor needs.
@@ -230,9 +239,7 @@ fn decrypt_to_writer<W: Write>(
     let input = std::fs::File::open(src)
         .with_context(|| format!("cannot open {} for decryption", src.display()))?;
     let decryptor = age::Decryptor::new(input).context("not an age file")?;
-    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let mut identity = age::scrypt::Identity::new(secret);
-    identity.set_max_work_factor(max_log_n);
+    let identity = scrypt_identity(passphrase, max_log_n);
     let mut reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|e| match required {
@@ -346,9 +353,7 @@ pub fn decrypt_bytes(passphrase: &str, ciphertext: &[u8]) -> Result<Vec<u8>> {
     let required = scrypt_log_n_from_bytes(ciphertext);
     let max_log_n = decrypt_max_log_n();
     let decryptor = age::Decryptor::new(ciphertext).context("not an age file")?;
-    let secret = age::secrecy::SecretString::from(passphrase.to_owned());
-    let mut identity = age::scrypt::Identity::new(secret);
-    identity.set_max_work_factor(max_log_n);
+    let identity = scrypt_identity(passphrase, max_log_n);
     let mut reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|e| match required {
@@ -363,6 +368,23 @@ pub fn decrypt_bytes(passphrase: &str, ciphertext: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     reader.read_to_end(&mut out).context("age decryption failed")?;
     Ok(out)
+}
+
+/// Returns whether the age ciphertext at `path` belongs to
+/// `passphrase`. Only the header is processed (scrypt runs) and the
+/// payload stream is dropped unread, so this is cheap for large
+/// objects; `false` for non-age files or a wrong passphrase.
+pub fn can_decrypt_with(path: &Path, passphrase: &str) -> bool {
+    let Ok(input) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(decryptor) = age::Decryptor::new(input) else {
+        return false;
+    };
+    let identity = scrypt_identity(passphrase, decrypt_max_log_n());
+    decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .is_ok()
 }
 
 /// Writes `RESTORE.md` and `restore.sh` next to an encrypted backup.
@@ -754,6 +776,22 @@ mod tests {
         std::fs::write(&src, b"hello ripcord").unwrap();
         encrypt_file("right-passphrase", &src, &enc).unwrap();
         assert!(decrypt_file_sha256("wrong-passphrase", &enc, None).is_err());
+    }
+
+    #[test]
+    fn can_decrypt_with_matches_the_passphrase() {
+        fast_work_factor();
+        // Unique per test: the directory is removed at the end.
+        let dir = std::env::temp_dir().join(format!("ripcord-can-decrypt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("p.bin");
+        let enc = dir.join("p.age");
+        std::fs::write(&plain, b"secret bytes").unwrap();
+        encrypt_file("right", &plain, &enc).unwrap();
+        assert!(can_decrypt_with(&enc, "right"));
+        assert!(!can_decrypt_with(&enc, "wrong"));
+        assert!(!can_decrypt_with(&plain, "right"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

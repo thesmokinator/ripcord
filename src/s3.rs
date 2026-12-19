@@ -162,6 +162,18 @@ pub fn multipart_plan(size: u64, threshold: u64) -> Option<(u64, u64)> {
     Some((part, count))
 }
 
+/// Upper bound on the stored size of an age ciphertext for
+/// `plaintext_size` bytes of input: the age header plus one 64-byte
+/// authentication tag per 64 KiB chunk, generously bounded. Shared by
+/// upload planning and the stored-size sanity check so both agree on
+/// what "plausible ciphertext size" means.
+pub(crate) fn ciphertext_upper_bound(plaintext_size: u64) -> u64 {
+    let chunks = plaintext_size / 65536 + 1;
+    plaintext_size
+        .saturating_add(8192)
+        .saturating_add(64u64.saturating_mul(chunks))
+}
+
 /// Multipart threshold from `RIPCORD_S3_MULTIPART_THRESHOLD_MB`.
 pub(crate) fn multipart_threshold() -> u64 {
     match std::env::var("RIPCORD_S3_MULTIPART_THRESHOLD_MB") {
@@ -341,6 +353,11 @@ fn upload_workers() -> usize {
         .clamp(1, 16)
 }
 
+/// Maximum age of local multipart state: resume JSON older than this is
+/// not resumed, and staged ciphertext / staging temporaries older than
+/// this are cleaned up as stale.
+pub(crate) const RESUME_MAX_AGE_SECS: u64 = 7 * 86_400;
+
 /// Persisted resume state for one multipart upload (local cache file).
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ResumeState {
@@ -396,7 +413,7 @@ fn persist_resume_state(path: &Path, state: &ResumeState) -> Result<()> {
 
 /// Resume identity of a source file: size, mtime (seconds) and the
 /// SHA-256 of its content (see `ResumeState::fingerprint`).
-fn resume_fingerprint(size: u64, mtime_secs: u64, content_sha256: &str) -> String {
+pub(crate) fn resume_fingerprint(size: u64, mtime_secs: u64, content_sha256: &str) -> String {
     format!("{size}:{mtime_secs}:{content_sha256}")
 }
 
@@ -435,6 +452,56 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Directory holding local multipart state: resume JSON, staged
+/// ciphertext and their temporaries.
+fn multipart_dir() -> std::path::PathBuf {
+    crate::photos::cache_dir().join("multipart")
+}
+
+/// Removes stale ciphertext staging leftovers (`*.cipher` and
+/// `.ripcord-cipher-*` entries) from [`multipart_dir`]. Best-effort:
+/// fresh entries and unrelated files are never touched.
+pub(crate) fn cleanup_stale_ciphertext_staging() {
+    cleanup_stale_ciphertext_staging_in(&multipart_dir());
+}
+
+/// Testable core of [`cleanup_stale_ciphertext_staging`]: removes the
+/// matching entries in `dir` whose mtime is at least
+/// [`RESUME_MAX_AGE_SECS`] old. Entries whose metadata or mtime cannot
+/// be read are kept: never delete what cannot be proven stale.
+fn cleanup_stale_ciphertext_staging_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".cipher") && !name.starts_with(".ripcord-cipher-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let stale = metadata
+            .modified()
+            .map(|t| {
+                t.elapsed()
+                    .map(|d| d.as_secs() >= RESUME_MAX_AGE_SECS)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// A streaming multipart upload session with parallel part upload.
@@ -497,7 +564,7 @@ impl MultipartUpload {
         if let Some(spec) = &resume {
             if let Ok(text) = std::fs::read_to_string(&spec.path) {
                 if let Ok(st) = serde_json::from_str::<ResumeState>(&text) {
-                    let fresh = now_unix().saturating_sub(st.created_unix) < 7 * 86_400;
+                    let fresh = now_unix().saturating_sub(st.created_unix) < RESUME_MAX_AGE_SECS;
                     if fresh
                         && st.part_size == part_size
                         && st.fingerprint == spec.fingerprint
@@ -1037,15 +1104,27 @@ impl S3Client {
     /// Local resume-state location for a multipart upload of `key`
     /// (full key) for source fingerprint `fingerprint`.
     pub fn resume_path_for(&self, key: &str, fingerprint: &str) -> ResumeSpec {
-        let digest = sha256_hex(
-            format!("{}|{}|{}|{}", self.endpoint, self.bucket, key, fingerprint).as_bytes(),
-        );
         ResumeSpec {
-            path: crate::photos::cache_dir()
-                .join("multipart")
-                .join(format!("{digest}.json")),
+            path: multipart_dir().join(format!("{}.json", self.resume_digest(key, fingerprint))),
             fingerprint: fingerprint.to_string(),
         }
+    }
+
+    /// Local staging location for the ciphertext of a multipart upload
+    /// of `key` (full key) for source fingerprint `fingerprint`: the
+    /// same digest as [`S3Client::resume_path_for`] with a `.cipher`
+    /// extension, so ciphertext and resume state of one upload always
+    /// live next to each other.
+    pub(crate) fn staging_path_for(&self, key: &str, fingerprint: &str) -> std::path::PathBuf {
+        multipart_dir().join(format!("{}.cipher", self.resume_digest(key, fingerprint)))
+    }
+
+    /// Stable digest identifying one source version of an upload:
+    /// endpoint, bucket, key and source fingerprint.
+    fn resume_digest(&self, key: &str, fingerprint: &str) -> String {
+        sha256_hex(
+            format!("{}|{}|{}|{}", self.endpoint, self.bucket, key, fingerprint).as_bytes(),
+        )
     }
 
     /// Uploads a local file to a destination-relative key. Files above
@@ -1441,6 +1520,23 @@ mod tests {
     }
 
     #[test]
+    fn ciphertext_upper_bound_covers_real_age_overhead() {
+        std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
+        let dir = std::env::temp_dir().join(format!("ripcord-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("plain.bin");
+        std::fs::write(&src, vec![7u8; 300 * 1024]).unwrap();
+        let enc = dir.join("plain.age");
+        crate::encrypt::encrypt_file("pw", &src, &enc).unwrap();
+        let plain = 300 * 1024u64;
+        let cipher = std::fs::metadata(&enc).unwrap().len();
+        assert!(cipher >= plain);
+        assert!(cipher <= ciphertext_upper_bound(plain));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn error_kind_classifies_causes() {
         assert_eq!(error_kind("S3 PUT k failed: HTTP 503: SlowDown"), "http_503");
         assert_eq!(error_kind("S3 PUT k failed: HTTP 500: boom"), "http_500");
@@ -1791,5 +1887,48 @@ mod tests {
         assert_eq!(a.path, b.path);
         assert_ne!(a.path, c.path);
         assert_eq!(a.fingerprint, "123:45");
+    }
+
+    #[test]
+    fn staging_path_is_deterministic_and_fingerprint_sensitive() {
+        let client = dummy_client();
+        let a = client.staging_path_for("bucket/key", "123:45:abc");
+        let b = client.staging_path_for("bucket/key", "123:45:abc");
+        let c = client.staging_path_for("bucket/key", "123:45:def");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.extension().unwrap(), "cipher");
+        let state = client.resume_path_for("bucket/key", "123:45:abc");
+        assert_eq!(a.with_extension("json"), state.path);
+    }
+
+    #[test]
+    fn cleanup_removes_only_old_ciphertext_entries() {
+        let dir = std::env::temp_dir().join(format!("ripcord-cipher-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_cipher = dir.join("a.cipher");
+        let old_tmp = dir.join(".ripcord-cipher-1-2");
+        let fresh_cipher = dir.join("b.cipher");
+        let unrelated = dir.join("state.json");
+        for p in [&old_cipher, &old_tmp, &fresh_cipher, &unrelated] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let old =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(RESUME_MAX_AGE_SECS + 60);
+        for p in [&old_cipher, &old_tmp, &unrelated] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+        cleanup_stale_ciphertext_staging_in(&dir);
+        assert!(!old_cipher.exists());
+        assert!(!old_tmp.exists());
+        assert!(fresh_cipher.exists());
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

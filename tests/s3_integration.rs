@@ -200,7 +200,7 @@ fn moto_s3_integration() {
             bucket: enc_bucket,
             region: "us-east-1".to_string(),
             prefix: String::new(),
-            endpoint: Some(endpoint),
+            endpoint: Some(endpoint.clone()),
             access_key_env: "RIPCORD_MOTO_ACCESS_KEY".to_string(),
             secret_key_env: "RIPCORD_MOTO_SECRET_KEY".to_string(),
             session_token_env: None,
@@ -242,6 +242,166 @@ fn moto_s3_integration() {
         sha256_file(&restored_file).unwrap(),
         expected_hash,
         "encrypted restore hash mismatch"
+    );
+
+    // --- Encrypted multipart resume after interruption ---
+    std::env::set_var("RIPCORD_S3_MULTIPART_THRESHOLD_MB", "0");
+    let resume_bucket = unique_bucket("resume");
+    create_bucket(&endpoint, &resume_bucket);
+    let resume_root = root.join("resume");
+    let resume_src = resume_root.join("src");
+    let big = resume_src.join("huge-secret.bin");
+    let big_size = 48 * 1024 * 1024; // 16 MiB parts: four parts once encrypted
+    write_pattern(&big, big_size);
+    let cache = resume_root.join("cache");
+    let cfg_path = resume_root.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[[destinations]]\nid = \"s3\"\nkind = \"s3\"\nbucket = \"{resume_bucket}\"\nregion = \"us-east-1\"\nendpoint = \"{endpoint}\"\naccess_key_env = \"RIPCORD_MOTO_ACCESS_KEY\"\nsecret_key_env = \"RIPCORD_MOTO_SECRET_KEY\"\n\n\
+             [[sources]]\nid = \"docs\"\nkind = \"folder\"\npath = \"{}\"\n\n\
+             [[plans]]\nname = \"enc\"\ndestination = \"s3\"\nmode = \"incremental\"\nencrypt = true\npassphrase_env = \"RIPCORD_MOTO_PASSPHRASE\"\nsources = [\"docs\"]\n",
+            resume_src.display(),
+        ),
+    )
+    .unwrap();
+
+    // Run 1: interrupt after at least one part is persisted.
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ripcord"))
+        .args(["--config", cfg_path.to_str().unwrap(), "run", "--plan", "enc"])
+        .env("XDG_CACHE_HOME", &cache)
+        .env("RIPCORD_ENCRYPT_LOG_N", "10")
+        .env("RIPCORD_S3_UPLOAD_WORKERS", "1")
+        .env("RIPCORD_S3_MULTIPART_THRESHOLD_MB", "0")
+        .env("RIPCORD_LOG_DIR", resume_root.join("logs1"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let multipart_dir = cache.join("ripcord/multipart");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let (upload_id, done_parts) = loop {
+        assert!(std::time::Instant::now() < deadline, "no multipart state appeared");
+        let mut found = None;
+        if let Ok(rd) = std::fs::read_dir(&multipart_dir) {
+            for entry in rd.flatten() {
+                let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let parts = v["parts"].as_array().cloned().unwrap_or_default();
+                if !parts.is_empty() {
+                    found = Some((v["upload_id"].as_str().unwrap().to_string(), parts.len()));
+                    break;
+                }
+            }
+        }
+        if let Some(found) = found {
+            break found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert!(done_parts < 3, "upload finished before it could be interrupted; increase big_size");
+    assert!(
+        std::fs::read_dir(&multipart_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().map(|x| x == "cipher").unwrap_or(false)),
+        "staging ciphertext missing after the interruption"
+    );
+
+    // Run 2: resume to completion with S3 debug logging.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ripcord"))
+        .args(["--config", cfg_path.to_str().unwrap(), "run", "--plan", "enc", "--resume"])
+        .env("XDG_CACHE_HOME", &cache)
+        .env("RIPCORD_ENCRYPT_LOG_N", "10")
+        .env("RIPCORD_S3_UPLOAD_WORKERS", "1")
+        .env("RIPCORD_S3_MULTIPART_THRESHOLD_MB", "0")
+        .env("RIPCORD_S3_DEBUG", "1")
+        .env("RIPCORD_LOG_DIR", resume_root.join("logs2"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("(resumed)"));
+
+    // No completed part was uploaded again.
+    fn part_numbers(line: &str) -> Vec<u64> {
+        line.split("partNumber=")
+            .skip(1)
+            .filter_map(|rest| {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse().ok()
+            })
+            .collect()
+    }
+    let log = std::fs::read_to_string(resume_root.join("logs2/ripcord.log")).unwrap();
+    let reuploaded: Vec<u64> = log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"s3_attempt\"") && l.contains("\"method\":\"PUT\""))
+        .flat_map(part_numbers)
+        .collect();
+    assert!(
+        !reuploaded.is_empty(),
+        "no part PUTs in the resume log: filter broken or nothing left to upload"
+    );
+    assert!(
+        reuploaded.iter().all(|n| *n > done_parts as u64),
+        "re-uploaded parts {reuploaded:?}, already had {done_parts} ({upload_id})"
+    );
+
+    // Staging and resume state are gone after success (a killed run may
+    // leave an unrelated `.ripcord-resume-*` temporary behind).
+    let leftovers: Vec<PathBuf> = std::fs::read_dir(&multipart_dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.iter().all(|p| !matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("json" | "cipher")
+        )),
+        "staging ciphertext or resume state left after success: {leftovers:?}"
+    );
+
+    // Restore and compare hashes.
+    let cfg_resume = Config {
+        destinations: vec![Destination::S3 {
+            id: "s3".to_string(),
+            bucket: resume_bucket,
+            region: "us-east-1".to_string(),
+            prefix: String::new(),
+            endpoint: Some(endpoint.clone()),
+            access_key_env: "RIPCORD_MOTO_ACCESS_KEY".to_string(),
+            secret_key_env: "RIPCORD_MOTO_SECRET_KEY".to_string(),
+            session_token_env: None,
+            server_side_encryption: None,
+        }],
+        plans: vec![Plan {
+            name: "enc".to_string(),
+            destination: "s3".to_string(),
+            mode: Mode::Incremental,
+            sources: vec!["docs".to_string()],
+            encrypt: true,
+            passphrase_env: Some("RIPCORD_MOTO_PASSPHRASE".to_string()),
+            exclude: vec![],
+            include_hidden: None,
+            evict_after_copy: None,
+            download_timeout_secs: None,
+        }],
+        sources: vec![FolderSource {
+            id: "docs".to_string(),
+            kind: None,
+            path: resume_src,
+        }],
+        settings: Settings::default(),
+    };
+    let plan_resume = cfg_resume.plan("enc").unwrap().clone();
+    assert!(verify_plan(&cfg_resume, &plan_resume, None, true, true).unwrap().is_empty());
+    let out_dir = resume_root.join("restored");
+    restore_plan(&cfg_resume, &plan_resume, &out_dir, None, None, true, true).unwrap();
+    assert_eq!(
+        sha256_file(&out_dir.join("docs/huge-secret.bin")).unwrap(),
+        sha256_file(&big).unwrap(),
+        "resumed encrypted restore hash mismatch"
     );
 
     let _ = std::fs::remove_dir_all(&root);

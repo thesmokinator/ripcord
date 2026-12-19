@@ -424,10 +424,7 @@ fn stored_size_ok(plan: &Plan, plaintext_size: u64, stored_size: u64) -> bool {
     if !plan.encrypt {
         return stored_size == plaintext_size;
     }
-    let chunks = plaintext_size / 65536 + 1;
-    let max_overhead = 8192u64.saturating_add(64u64.saturating_mul(chunks));
-    stored_size >= plaintext_size
-        && stored_size <= plaintext_size.saturating_add(max_overhead)
+    stored_size >= plaintext_size && stored_size <= crate::s3::ciphertext_upper_bound(plaintext_size)
 }
 
 /// Returns a manifest record when the file is unchanged according to
@@ -498,10 +495,12 @@ fn head_workers() -> usize {
 }
 
 /// Removes staging leftovers (`ripcord-stage-*` dirs, `ripcord-enc-*`
-/// files) from other, dead ripcord processes older than one hour.
+/// files) from other, dead ripcord processes older than one hour, plus
+/// stale ciphertext staging next to the multipart resume state.
 /// Best-effort: concurrent runs of this process keep their own paths
 /// (pid-scoped names), and fresh entries are never touched.
 fn cleanup_stale_staging() {
+    crate::s3::cleanup_stale_ciphertext_staging();
     let tmp = std::env::temp_dir();
     let Ok(rd) = std::fs::read_dir(&tmp) else {
         return;
