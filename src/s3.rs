@@ -413,7 +413,7 @@ fn persist_resume_state(path: &Path, state: &ResumeState) -> Result<()> {
 
 /// Resume identity of a source file: size, mtime (seconds) and the
 /// SHA-256 of its content (see `ResumeState::fingerprint`).
-fn resume_fingerprint(size: u64, mtime_secs: u64, content_sha256: &str) -> String {
+pub(crate) fn resume_fingerprint(size: u64, mtime_secs: u64, content_sha256: &str) -> String {
     format!("{size}:{mtime_secs}:{content_sha256}")
 }
 
@@ -1115,8 +1115,6 @@ impl S3Client {
     /// same digest as [`S3Client::resume_path_for`] with a `.cipher`
     /// extension, so ciphertext and resume state of one upload always
     /// live next to each other.
-    // Wired into the encrypted upload path by the follow-up task.
-    #[allow(dead_code)]
     pub(crate) fn staging_path_for(&self, key: &str, fingerprint: &str) -> std::path::PathBuf {
         multipart_dir().join(format!("{}.cipher", self.resume_digest(key, fingerprint)))
     }

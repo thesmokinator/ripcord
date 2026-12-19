@@ -143,8 +143,6 @@ fn is_disk_full(err: &anyhow::Error) -> bool {
 /// back to streaming), and `Err` for other failures. The staging file
 /// is only ever written atomically (temporary sibling + rename), so it
 /// never holds a partial ciphertext.
-// Wired into the encrypted upload path by the follow-up task.
-#[allow(dead_code)]
 fn ensure_staged_ciphertext(
     src: &Path,
     passphrase: &str,
@@ -689,39 +687,47 @@ impl Store for S3Store {
         mtime: Option<std::time::SystemTime>,
         on_progress: Option<ProgressHandle>,
     ) -> Result<()> {
-        let size = std::fs::metadata(src)
-            .with_context(|| format!("cannot stat {}", src.display()))?
-            .len();
+        let metadata = std::fs::metadata(src)
+            .with_context(|| format!("cannot stat {}", src.display()))?;
+        let size = metadata.len();
         let Some((part_size, _count)) =
             crate::s3::multipart_plan(size, crate::s3::multipart_threshold())
         else {
             // Small files: staged encryption + single PUT (default).
             return put_encrypted_staged(self, rel, src, passphrase, mtime, on_progress);
         };
-        // Large files: encrypt as a stream directly into multipart
-        // parts — no full-size staging file, bounded memory (one part),
-        // live upload progress from the session callbacks. Ciphertext
-        // size differs from plaintext by <1 KiB, so the session's
-        // uploaded-bytes counter is reported against the plaintext size.
+        // Large files: stage one complete ciphertext next to the upload's
+        // resume state, then upload it through the resumable plain
+        // multipart path. An interrupted upload resumes from the parts
+        // already stored server-side instead of restarting from zero.
+        let mtime_secs = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let content_sha256 = crate::s3::sha256_file(src)?;
+        let fingerprint = crate::s3::resume_fingerprint(size, mtime_secs, &content_sha256);
         let key = self.client.key_for(rel);
-        let mut extra = vec![("content-type".to_string(), "binary/octet-stream".to_string())];
-        if let Some(sse) = &self.client.server_side_encryption {
-            extra.push(("x-amz-server-side-encryption".to_string(), sse.clone()));
-        }
-        let mut session = crate::s3::MultipartUpload::new(
-            self.client.clone(), &key, &extra, part_size, on_progress, None,
-        )?;
-        let result = crate::encrypt::encrypt_streaming(passphrase, src, &mut session, None);
-        match result {
-            Ok(_) => session.finish(),
-            Err(e) => {
-                let cause = session.abort();
-                Err(match cause {
-                    Some(c) if !format!("{e:#}").contains(&c) => {
-                        e.context(format!("multipart worker error: {c}"))
-                    }
-                    _ => e,
-                })
+        let staging = self.client.staging_path_for(&key, &fingerprint);
+        let available = staging
+            .parent()
+            .and_then(|p| fs2::available_space(p).ok())
+            .unwrap_or(u64::MAX);
+        match ensure_staged_ciphertext(src, passphrase, size, &staging, available)? {
+            Some(staged) => {
+                let result = self.put_file_progress(rel, &staged, mtime, on_progress);
+                if result.is_ok() {
+                    let _ = std::fs::remove_file(&staged);
+                }
+                result
+            }
+            None => {
+                crate::log::warn(
+                    "encrypted_staging_fallback",
+                    serde_json::json!({"key": key, "reason": "insufficient free space for staging ciphertext"}),
+                );
+                self.stream_encrypted_multipart(rel, src, passphrase, size, part_size, on_progress)
             }
         }
     }
@@ -792,6 +798,46 @@ impl Store for S3Store {
             drop(tx);
             rx.into_iter().collect()
         })
+    }
+}
+
+impl S3Store {
+    /// Encrypts `src` as a stream directly into multipart parts of a
+    /// fresh upload: no full-size staging file, bounded memory (one
+    /// part), live upload progress from the session callbacks.
+    /// Ciphertext size differs from plaintext by <1 KiB, so the
+    /// session's uploaded-bytes counter is reported against the
+    /// plaintext size.
+    fn stream_encrypted_multipart(
+        &self,
+        rel: &str,
+        src: &Path,
+        passphrase: &str,
+        _size: u64,
+        part_size: u64,
+        on_progress: Option<ProgressHandle>,
+    ) -> Result<()> {
+        let key = self.client.key_for(rel);
+        let mut extra = vec![("content-type".to_string(), "binary/octet-stream".to_string())];
+        if let Some(sse) = &self.client.server_side_encryption {
+            extra.push(("x-amz-server-side-encryption".to_string(), sse.clone()));
+        }
+        let mut session = crate::s3::MultipartUpload::new(
+            self.client.clone(), &key, &extra, part_size, on_progress, None,
+        )?;
+        let result = crate::encrypt::encrypt_streaming(passphrase, src, &mut session, None);
+        match result {
+            Ok(_) => session.finish(),
+            Err(e) => {
+                let cause = session.abort();
+                Err(match cause {
+                    Some(c) if !format!("{e:#}").contains(&c) => {
+                        e.context(format!("multipart worker error: {c}"))
+                    }
+                    _ => e,
+                })
+            }
+        }
     }
 }
 
