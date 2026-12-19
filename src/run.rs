@@ -424,10 +424,7 @@ fn stored_size_ok(plan: &Plan, plaintext_size: u64, stored_size: u64) -> bool {
     if !plan.encrypt {
         return stored_size == plaintext_size;
     }
-    let chunks = plaintext_size / 65536 + 1;
-    let max_overhead = 8192u64.saturating_add(64u64.saturating_mul(chunks));
-    stored_size >= plaintext_size
-        && stored_size <= plaintext_size.saturating_add(max_overhead)
+    stored_size >= plaintext_size && stored_size <= crate::s3::ciphertext_upper_bound(plaintext_size)
 }
 
 /// Returns a manifest record when the file is unchanged according to

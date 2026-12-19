@@ -162,6 +162,18 @@ pub fn multipart_plan(size: u64, threshold: u64) -> Option<(u64, u64)> {
     Some((part, count))
 }
 
+/// Upper bound on the stored size of an age ciphertext for
+/// `plaintext_size` bytes of input: the age header plus one 64-byte
+/// authentication tag per 64 KiB chunk, generously bounded. Shared by
+/// upload planning and the stored-size sanity check so both agree on
+/// what "plausible ciphertext size" means.
+pub(crate) fn ciphertext_upper_bound(plaintext_size: u64) -> u64 {
+    let chunks = plaintext_size / 65536 + 1;
+    plaintext_size
+        .saturating_add(8192)
+        .saturating_add(64u64.saturating_mul(chunks))
+}
+
 /// Multipart threshold from `RIPCORD_S3_MULTIPART_THRESHOLD_MB`.
 pub(crate) fn multipart_threshold() -> u64 {
     match std::env::var("RIPCORD_S3_MULTIPART_THRESHOLD_MB") {
@@ -1438,6 +1450,23 @@ mod tests {
         let (part, count) = multipart_plan(20 * mib, 0).unwrap();
         assert_eq!(part, 16 * mib);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn ciphertext_upper_bound_covers_real_age_overhead() {
+        std::env::set_var("RIPCORD_ENCRYPT_LOG_N", "10");
+        let dir = std::env::temp_dir().join(format!("ripcord-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("plain.bin");
+        std::fs::write(&src, vec![7u8; 300 * 1024]).unwrap();
+        let enc = dir.join("plain.age");
+        crate::encrypt::encrypt_file("pw", &src, &enc).unwrap();
+        let plain = 300 * 1024u64;
+        let cipher = std::fs::metadata(&enc).unwrap().len();
+        assert!(cipher >= plain);
+        assert!(cipher <= ciphertext_upper_bound(plain));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
