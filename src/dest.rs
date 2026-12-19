@@ -241,8 +241,10 @@ pub trait Store {
     /// plaintext bytes through `progress` where the implementation
     /// streams. Default: encrypt to a temporary staging file (always
     /// deleted afterwards, success or failure), then `put_file`.
-    /// Large-file implementations stream instead of staging a second
-    /// full copy on disk (see `S3Store` / `FolderStore` overrides).
+    /// Large-file implementations may stream instead of staging a
+    /// second full copy on disk (see `S3Store` / `FolderStore`
+    /// overrides); `S3Store` stages when space allows so an interrupted
+    /// multipart upload can resume, and streams only as a fallback.
     fn put_encrypted_stream(
         &self,
         rel: &str,
